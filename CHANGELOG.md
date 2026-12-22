@@ -2,6 +2,8 @@
 
 All notable changes are documented in [GitHub Releases](https://github.com/JFK/gh-issue-driven/releases).
 
+## [v0.18.0](https://github.com/JFK/gh-issue-driven/releases/tag/v0.18.0) — 2026-12-22
+
 ## [v0.17.0](https://github.com/JFK/gh-issue-driven/releases/tag/v0.17.0) — 2026-11-03
 
 ## [v0.16.0](https://github.com/JFK/gh-issue-driven/releases/tag/v0.16.0) — 2026-06-16
