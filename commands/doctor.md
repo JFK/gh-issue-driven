@@ -59,9 +59,12 @@ Group checks under three headings: **Required**, **Recommended**, **Informationa
    - `python3` is recommended (used by some helper checks).
    For each missing one print a `❌` and `try: apt install <pkg>` / `brew install <pkg>` hint when `fix` is set.
 
-### Copilot review setup (interactive — runs before the rest of the recommended checks)
+### Copilot review setup (interactive — only when `review.provider` is `copilot` or `both`)
 
-> **Note:** `copilot.enabled` is **deprecated and ignored** as of v0.12.x. Review is now opt-in: `review.provider` defaults to `none`, and the Copilot review loop lives in `/gh-issue-driven:review` (step 5), not in `/gh-issue-driven:ship`. This section is still useful for verifying that Copilot is reachable when the operator does choose `review.provider=copilot`.
+> **Note:** Review is opt-in: `review.provider` defaults to `none`, and the Copilot review loop lives in `/gh-issue-driven:review` (step 5), not in `/gh-issue-driven:ship`. This section therefore **depends on `review.provider`** (read from the effective config as described under "Check logic" below):
+>
+> - `none` or `code-review` → print one line `ℹ️  Copilot setup: skipped (review.provider=<value> — the Copilot reviewer is not enabled)` and skip the **whole** section: no prompt, no cache write, no gh version check, never a `⚠️` or `❌`.
+> - `copilot` or `both` → run the section as written below.
 
 The Copilot review loop in `/gh-issue-driven:review` works in two modes. **One must be true** for the loop to function end-to-end:
 
@@ -92,7 +95,7 @@ The 7-day TTL is a fixed const in this command, not a config knob — re-confirm
 
 Load the effective configuration just-in-time for this section: read `~/.claude/gh-issue-driven-config.json` if it exists and parses cleanly, then deep-merge user values over the built-in defaults documented in `/gh-issue-driven:config`. If the file is absent or unparseable, use the defaults silently — the broader Configuration file health check at step 13 (informational) will surface the parse error separately. The just-in-time load is necessary because this Copilot setup section runs in the Required-checks zone, **before** step 13; the two reads do not conflict because step 13 is informational and never blocks.
 
-From the merged config, read `copilot.skip_setup_prompt` (default `false`). If true, print one line `✅ Copilot setup: prompt skipped (copilot.skip_setup_prompt=true)` and skip to the gh version check at the bottom of this section.
+From the merged config, read `review.provider` (default `"none"`) first and apply the Note at the top of this section — for `none` / `code-review` print the informational line and skip everything below. Otherwise read `copilot.skip_setup_prompt` (default `false`). If true, print one line `✅ Copilot setup: prompt skipped (copilot.skip_setup_prompt=true)` and skip to the gh version check at the bottom of this section.
 
 Otherwise:
 
@@ -140,7 +143,7 @@ Otherwise:
      - **"No, Mode B (gh CLI)"** → delete the cache file (so the next run re-prompts). Fall through to the gh version check, which will hard-fail if `gh < 2.88.0`.
      - **"Skip"** → do not refresh, do not delete. Print a hint that setting `copilot.skip_setup_prompt=true` will silence this prompt permanently. Continue to the gh version check.
 
-3. **gh CLI version check** (always runs after the cache logic resolves). Use the same portable POSIX-awk compare as `commands/ship.md` step 1's pre-flight to keep the two paths in lockstep:
+3. **gh CLI version check** (always runs after the cache logic resolves). Use the same portable POSIX-awk compare as the "gh CLI version check" at the start of the Copilot loop in `commands/review.md` to keep the two paths in lockstep:
 
    ```bash
    # Strip a leading "v" so a future "gh version v2.88.0" output still parses cleanly.
@@ -154,9 +157,9 @@ Otherwise:
      sub(/^v/, "", ver);
      split(ver, v, ".");
      # exit 0 = OK (>= 2.88.0), exit 1 = too old.
-     # NOTE: this is OPPOSITE polarity to ship.md step 1 (which uses
-     # awk-true=older because ship.md emits a warning while doctor.md
-     # sets a positive flag). Same idiom, different sense.
+     # NOTE: this is OPPOSITE polarity to review.md's gh CLI version check
+     # (which uses awk-true=older because review.md emits a warning while
+     # doctor.md sets a positive flag). Same idiom, different sense.
      if ((v[1]+0) > 2)  exit 0     # major > 2 → newer → OK
      if ((v[1]+0) < 2)  exit 1     # major < 2 → older → not OK
      if ((v[2]+0) >= 88) exit 0    # major == 2, minor >= 88 → OK
@@ -194,12 +197,18 @@ Otherwise:
 
 #### Plugin Metadata Resolution Procedure
 
-This procedure is called by each plugin check (steps 7-10) to probe presence, read metadata, and verify origin. Run it in the same shell context as the calling step.
+This procedure is called by each plugin check (steps 7-11) to probe presence, read metadata, and verify origin. Run it in the same shell context as the calling step.
+
+**Cache layout**: Claude Code caches a plugin at `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/` — the marketplace directory name is arbitrary and often differs from the plugin name (e.g. `kagura-plugins/claude-c-suite/1.6.0`, `claude-plugins-official/superpowers/7.0.2`). A plugin `<p>` is installed when this probe prints a path (the second glob covers the legacy flat layout `cache/<p>*`):
+
+```bash
+ls -d ~/.claude/plugins/cache/*/<p> ~/.claude/plugins/cache/<p>* 2>/dev/null | head -1
+```
 
 **Inputs** (supplied by the calling step):
-- `PMRP_GLOB` — glob pattern relative to `~/.claude/plugins/cache/` that identifies the plugin's cache root (e.g. `claude-c-suite*`)
-- `PMRP_SKILL` — plugin skill name, used for display and as the lookup key in `doctor.expected_origins` (e.g. `claude-c-suite`)
-- `PMRP_OFFICIAL` — `true` if the plugin lives under `claude-plugins-official/`, otherwise `false`
+- `PMRP_SKILL` — plugin name `<p>`, used for the probe above, for display, and as the lookup key in `doctor.expected_origins` (e.g. `claude-c-suite`)
+
+`PMRP_OFFICIAL` is derived, not supplied: `true` when the resolved root lies under `claude-plugins-official/`.
 
 **Outputs** (read by the calling step to decide the emoji line):
 - `PLUGIN_FOUND` — `true`/`false`
@@ -213,73 +222,81 @@ This procedure is called by each plugin check (steps 7-10) to probe presence, re
 ```bash
 set -euo pipefail
 
-# Step 1 — Find plugin root(s) in the cache.
-PMRP_ROOTS=$(ls -d ~/.claude/plugins/cache/${PMRP_GLOB} 2>/dev/null || true)
-if [ -z "$PMRP_ROOTS" ]; then
+# The block is one if/elif chain (no `return` — it runs inline, not inside a
+# function, and must stay valid under `set -e`).
+PMRP_REPO=""
+PMRP_JSON=""
+
+# Step 1 — Find the plugin root in the cache (marketplace layout first, then
+# the legacy flat layout). `|| true` keeps an unmatched glob from tripping set -e.
+PMRP_ROOT=$(ls -d ~/.claude/plugins/cache/*/"$PMRP_SKILL" ~/.claude/plugins/cache/"$PMRP_SKILL"* 2>/dev/null | head -1 || true)
+
+# Step 2 — Locate plugin.json candidates under the root. The versions are the
+# subdirectories of the plugin directory (<root>/<version>/.claude-plugin/plugin.json).
+# Step 3 — Select the newest by VERSION sort (`sort -V`; a lexical sort would
+# rank 0.9.0 above 0.17.0).
+if [ -n "$PMRP_ROOT" ]; then
+  PMRP_JSON=$(find "$PMRP_ROOT" -maxdepth 4 -path '*/.claude-plugin/plugin.json' 2>/dev/null | sort -V | tail -1 || true)
+fi
+
+if [ -z "$PMRP_ROOT" ]; then
   PLUGIN_FOUND=false
   PLUGIN_ORIGIN_DISPLAY="(not installed)"
   PLUGIN_ORIGIN_STATUS="absent"
-  PLUGIN_VERSION="none"
-  return  # caller emits ⚠️ missing line
-fi
-PLUGIN_FOUND=true
-
-# Step 2 — Locate plugin.json candidates under the root(s).
-PMRP_JSONS=$(find $PMRP_ROOTS -maxdepth 4 -name plugin.json \
-             -path '*/.claude-plugin/plugin.json' 2>/dev/null | sort)
-
-if [ -z "$PMRP_JSONS" ]; then
+  PLUGIN_VERSION="none"          # caller emits the ⚠️ missing line
+elif [ -z "$PMRP_JSON" ]; then
+  PLUGIN_FOUND=true
   PLUGIN_ORIGIN_DISPLAY="installed (no plugin.json found)"
   PLUGIN_ORIGIN_STATUS="no-metadata"
   PLUGIN_VERSION="unknown"
-  return
-fi
-
-# Step 3 — Select the canonical plugin.json (latest version by lex sort).
-PMRP_JSON=$(echo "$PMRP_JSONS" | tail -1)
-
-# Step 4 — Parse the JSON. Surface parse errors without aborting.
-if ! jq empty "$PMRP_JSON" 2>/dev/null; then
+elif ! jq empty "$PMRP_JSON" 2>/dev/null; then
+  # Step 4 — Parse the JSON. Surface parse errors without aborting.
+  PLUGIN_FOUND=true
   PLUGIN_ORIGIN_DISPLAY="installed (plugin.json corrupt)"
   PLUGIN_ORIGIN_STATUS="corrupt"
   PLUGIN_VERSION="unknown"
-  return
-fi
-
-PMRP_REPO=$(jq -r '.repository // empty' "$PMRP_JSON")
-PMRP_VER=$(jq -r '.version // empty' "$PMRP_JSON")
-PLUGIN_VERSION="${PMRP_VER:-unknown}"
-
-# Step 5 — Classify origin.
-if [ "$PMRP_OFFICIAL" = "true" ]; then
-  PLUGIN_ORIGIN_DISPLAY="claude-plugins-official (official)"
-  PLUGIN_ORIGIN_STATUS="official"
-elif [ -z "$PMRP_REPO" ]; then
-  PLUGIN_ORIGIN_DISPLAY="installed (no repository field in plugin.json)"
-  PLUGIN_ORIGIN_STATUS="no-metadata"
 else
-  # Look up expected origin from effective config.
-  PMRP_EXPECTED=$(jq -r --arg k "$PMRP_SKILL" \
-    '.doctor.expected_origins[$k] // empty' <(merged-effective-config-json))
+  PLUGIN_FOUND=true
+  PMRP_REPO=$(jq -r '.repository // empty' "$PMRP_JSON")
+  PMRP_VER=$(jq -r '.version // empty' "$PMRP_JSON")
+  PLUGIN_VERSION="${PMRP_VER:-unknown}"
 
-  # Strip https:// for display.
-  PMRP_DISPLAY_URL=$(echo "$PMRP_REPO" | sed 's|^https://||')
+  case "$PMRP_ROOT" in
+    */claude-plugins-official/*) PMRP_OFFICIAL=true ;;
+    *)                           PMRP_OFFICIAL=false ;;
+  esac
 
-  if [ -z "$PMRP_EXPECTED" ]; then
-    PLUGIN_ORIGIN_DISPLAY="${PMRP_DISPLAY_URL}@v${PLUGIN_VERSION}"
-    PLUGIN_ORIGIN_STATUS="unchecked"
-  elif [ "$PMRP_REPO" = "$PMRP_EXPECTED" ]; then
-    PLUGIN_ORIGIN_DISPLAY="${PMRP_DISPLAY_URL}@v${PLUGIN_VERSION}"
-    PLUGIN_ORIGIN_STATUS="expected"
+  # Step 5 — Classify origin.
+  if [ "$PMRP_OFFICIAL" = "true" ]; then
+    PLUGIN_ORIGIN_DISPLAY="claude-plugins-official (official)"
+    PLUGIN_ORIGIN_STATUS="official"
+  elif [ -z "$PMRP_REPO" ]; then
+    PLUGIN_ORIGIN_DISPLAY="installed (no repository field in plugin.json)"
+    PLUGIN_ORIGIN_STATUS="no-metadata"
   else
-    PMRP_EXP_DISPLAY=$(echo "$PMRP_EXPECTED" | sed 's|^https://||')
-    PLUGIN_ORIGIN_DISPLAY="origin mismatch: expected ${PMRP_EXP_DISPLAY}, got ${PMRP_DISPLAY_URL}@v${PLUGIN_VERSION}"
-    PLUGIN_ORIGIN_STATUS="unexpected"
+    # Look up expected origin from effective config.
+    PMRP_EXPECTED=$(jq -r --arg k "$PMRP_SKILL" \
+      '.doctor.expected_origins[$k] // empty' <(merged-effective-config-json))
+
+    # Strip https:// for display.
+    PMRP_DISPLAY_URL=$(echo "$PMRP_REPO" | sed 's|^https://||')
+
+    if [ -z "$PMRP_EXPECTED" ]; then
+      PLUGIN_ORIGIN_DISPLAY="${PMRP_DISPLAY_URL}@v${PLUGIN_VERSION}"
+      PLUGIN_ORIGIN_STATUS="unchecked"
+    elif [ "$PMRP_REPO" = "$PMRP_EXPECTED" ]; then
+      PLUGIN_ORIGIN_DISPLAY="${PMRP_DISPLAY_URL}@v${PLUGIN_VERSION}"
+      PLUGIN_ORIGIN_STATUS="expected"
+    else
+      PMRP_EXP_DISPLAY=$(echo "$PMRP_EXPECTED" | sed 's|^https://||')
+      PLUGIN_ORIGIN_DISPLAY="origin mismatch: expected ${PMRP_EXP_DISPLAY}, got ${PMRP_DISPLAY_URL}@v${PLUGIN_VERSION}"
+      PLUGIN_ORIGIN_STATUS="unexpected"
+    fi
   fi
 fi
 ```
 
-**Output line format** (caller emits after the procedure returns). Uses the same `✅ <name>` / `⚠️  <name>: <reason>` format as all other doctor checks (lines 35-38):
+**Output line format** (caller emits after the procedure returns). Uses the same `✅ <name>` / `⚠️  <name>: <reason>` format as all other doctor checks (the list at the top of "Steps"):
 
 | `PLUGIN_ORIGIN_STATUS` | Emoji | Line |
 |---|---|---|
@@ -299,11 +316,9 @@ CI scripts can parse with `grep '^PLUGIN_CHECK'` and fail on `status=unexpected`
 ---
 
 7. **Reviewer plugin: `claude-c-suite`**
-   - Probe: glob `~/.claude/plugins/cache/claude-c-suite*`, or attempt a no-op invocation of the Skill tool with `/claude-c-suite:ask` and detect "skill not found".
+   - Probe: the cache probe of the procedure above (`ls -d ~/.claude/plugins/cache/*/claude-c-suite ~/.claude/plugins/cache/claude-c-suite* 2>/dev/null | head -1`), or the `/claude-c-suite:ask` skill being listed among the session's available skills.
    - Run the Plugin Metadata Resolution Procedure with:
-     - `PMRP_GLOB=claude-c-suite*`
      - `PMRP_SKILL=claude-c-suite`
-     - `PMRP_OFFICIAL=false`
    - If `PLUGIN_FOUND=false`: emit `⚠️  claude-c-suite: not installed — gate1/gate2 will degrade to advisory-only`.
    - Otherwise: emit the status line per the procedure's output format.
    - When `fix` flag is set AND missing, append a 2-line `try:` block:
@@ -312,13 +327,11 @@ CI scripts can parse with `grep '^PLUGIN_CHECK'` and fail on `status=unexpected`
              /plugin install claude-c-suite@claude-c-suite
      ```
 
-8. **Reviewer plugin: `claude-phd-panel`** (optional but recommended for v0.2 features)
-   - Probe via plugin cache glob.
+8. **Reviewer plugin: `claude-phd-panel`** (optional — no command invokes it by default; useful as a custom `gate2.advisors` entry)
+   - Probe via the plugin cache probe.
    - Run the Plugin Metadata Resolution Procedure with:
-     - `PMRP_GLOB=claude-phd-panel*`
      - `PMRP_SKILL=claude-phd-panel`
-     - `PMRP_OFFICIAL=false`
-   - If `PLUGIN_FOUND=false`: emit `⚠️  claude-phd-panel: not installed — does not block v0.1.0 functionality`.
+   - If `PLUGIN_FOUND=false`: emit `⚠️  claude-phd-panel: not installed — optional, no default workflow depends on it`.
    - Otherwise: emit the status line per the procedure's output format.
    - When `fix` flag is set AND missing, append a 2-line `try:` block:
      ```
@@ -327,12 +340,10 @@ CI scripts can parse with `grep '^PLUGIN_CHECK'` and fail on `status=unexpected`
      ```
 
 9. **Memory plugin: `kagura-memory`**
-   - Probe: glob `~/.claude/plugins/cache/*kagura-memory*`, or check if the `mcp__kagura-memory__recall` tool is callable.
+   - Probe: the plugin cache probe, or check if the `mcp__kagura-memory__recall` tool is callable.
    - Run the Plugin Metadata Resolution Procedure with:
-     - `PMRP_GLOB=*kagura-memory*`
      - `PMRP_SKILL=kagura-memory`
-     - `PMRP_OFFICIAL=false`
-   - If `PLUGIN_FOUND=false` via glob but the MCP tool is callable: emit `✅ kagura-memory: installed via MCP (cache path not found, origin not verified)`.
+   - If `PLUGIN_FOUND=false` via the cache probe but the MCP tool is callable: emit `✅ kagura-memory: installed via MCP (cache path not found, origin not verified)`.
    - If both miss: emit `⚠️  kagura-memory: not installed — recall and session-start/summary will be skipped`.
    - Otherwise: emit the status line per the procedure's output format.
    - When `fix` flag is set AND missing, append a 2-line `try:` block:
@@ -342,11 +353,9 @@ CI scripts can parse with `grep '^PLUGIN_CHECK'` and fail on `status=unexpected`
      ```
 
 10. **Workflow plugin: `feature-dev`** (optional — enhances the implementation phase between `/start` and `/ship`; also provides the `code-reviewer` agent used by `/gh-issue-driven:ship --review=code-reviewer`)
-   - Probe via plugin cache glob: `~/.claude/plugins/cache/claude-plugins-official/feature-dev*`.
+   - Probe via the plugin cache probe (it normally resolves to `~/.claude/plugins/cache/claude-plugins-official/feature-dev`).
    - Run the Plugin Metadata Resolution Procedure with:
-     - `PMRP_GLOB=claude-plugins-official/feature-dev*`
      - `PMRP_SKILL=feature-dev`
-     - `PMRP_OFFICIAL=true`
    - If `PLUGIN_FOUND=false`: emit `⚠️  feature-dev: not installed — guided feature development (/feature-dev:feature-dev) will not be surfaced in /start step 17, and /gh-issue-driven:ship --review=code-reviewer will fall back to the gate2 cascade`.
    - Otherwise: emit the status line per the procedure's output format.
    - When `fix` flag is set AND missing, append:
@@ -356,17 +365,24 @@ CI scripts can parse with `grep '^PLUGIN_CHECK'` and fail on `status=unexpected`
      (Available from the Claude Code official marketplace — no marketplace add needed.)
 
 11. **Worktree plugin: `superpowers`** (optional — enhances `/gh-issue-driven:start --worktree`, `--with-plan`, and `--parallel` with smart directory selection, plan generation, and subagent-driven implementation respectively)
-   - Probe via plugin cache glob: `~/.claude/plugins/cache/superpowers*`. `start.md` step 13b uses the **identical glob probe** (`ls -d ~/.claude/plugins/cache/superpowers*`) so the two commands answer "is superpowers installed?" the same way — they MUST NOT drift. When changing the glob here, update `commands/start.md` step 13b in the same commit. Steps 12a (`--with-plan` → `/superpowers:writing-plans`) and 18b (`--parallel` → `/superpowers:subagent-driven-development`) rely on the same plugin; this single probe answers for all three flags.
+   - Probe via the plugin cache probe. `start.md` step 13b uses the **identical probe** (`ls -d ~/.claude/plugins/cache/*/superpowers ~/.claude/plugins/cache/superpowers* 2>/dev/null | head -1`) so the two commands answer "is superpowers installed?" the same way — they MUST NOT drift. When changing the probe here, update `commands/start.md` step 13b in the same commit. Steps 12a (`--with-plan` → `/superpowers:writing-plans`) and 18b (`--parallel` → `/superpowers:subagent-driven-development`) rely on the same plugin; this single probe answers for all three flags.
    - Run the Plugin Metadata Resolution Procedure with:
-     - `PMRP_GLOB=superpowers*`
      - `PMRP_SKILL=superpowers`
-     - `PMRP_OFFICIAL=false`
    - If `PLUGIN_FOUND=false`: emit ⚠️  `superpowers: not installed — /gh-issue-driven:start --worktree will fall back to direct git worktree add .worktrees/<branch> (still works); --with-plan and --parallel will degrade with a warning and continue without invoking the missing skills`.
    - Otherwise: emit the status line per the procedure's output format.
    - When `fix` flag is set AND missing, append a 2-line `try:` block:
      ```
         try: /plugin marketplace add obra/superpowers-marketplace
              /plugin install superpowers@superpowers-marketplace
+     ```
+
+11a. **Review skill: `/code-review`** (only when the effective `review.provider` is `code-review` or `both`; skip silently otherwise)
+   - `/gh-issue-driven:review` step 4 invokes `/code-review` for these providers. It is available when a `code-review` skill is listed among the session's available skills (recent Claude Code versions bundle it), or when the plugin cache probe finds it: `ls -d ~/.claude/plugins/cache/*/code-review ~/.claude/plugins/cache/code-review* 2>/dev/null | head -1`.
+   - Available → `✅ code-review: available`.
+   - Neither → `⚠️  code-review: not available — review.provider=<value> needs it; /gh-issue-driven:review will skip the /code-review portion`.
+   - When `fix` flag is set AND missing, append:
+     ```
+        try: /plugin install code-review
      ```
 
 > Note: the second token in `/plugin install <plugin>@<marketplace>` is the **marketplace name** (the `name` field in the marketplace's `marketplace.json`), NOT the GitHub repository slug. The README's [Install section](../README.md#60-second-quickstart) is the canonical place where the marketplace-name-vs-repo-slug distinction is documented; this `try:` block intentionally mirrors that exact form. If the exact `<plugin>@<marketplace>` syntax differs in your Claude Code version, the marketplace add line is the load-bearing part — you can then use the interactive `/plugin install` UI to pick the plugin from the just-added marketplace.
@@ -392,14 +408,14 @@ CI scripts can parse with `grep '^PLUGIN_CHECK'` and fail on `status=unexpected`
     ```
     Just to confirm the auth has API access.
 
-15. **Copilot reviewer reachability** (informational, may be unsupported on some plans)
+15. **Copilot reviewer reachability** (informational, may be unsupported on some plans; skip when `review.provider` is `none` or `code-review`)
     ```bash
     gh api repos/:owner/:repo/collaborators 2>/dev/null | grep -q copilot
     ```
     Print `✅` / `⚠️ Copilot reviewer not detected — may still work via @copilot mention`.
 
 16. **Stale state files**
-    List `~/.claude/cache/gh-issue-driven/*.json` and check whether the corresponding branch (decoded from filename) still exists locally:
+    List `~/.claude/cache/gh-issue-driven/*.json`, **skipping every file that is not a branch state file**: skip `*.copilot-setup.json` (this command's own confirmation cache) and any file whose JSON has no string `branch` field (`jq -e '.branch | type == "string"'` fails). For the remaining files, read the branch from the `branch` field (the filename is lossy — `/` was flattened to `-`) and check whether it still exists locally:
     ```bash
     git show-ref --verify --quiet refs/heads/<branch>
     ```

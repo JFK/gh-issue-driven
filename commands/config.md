@@ -50,7 +50,7 @@ In advisor-only mode, the 3-advisor aggregate is the gate2 signal. All three ret
 
 ### `review.provider`
 
-Selects which post-PR reviewer to use in review.md step 5 and the standalone `/gh-issue-driven:review` command. Default is `"none"` — review is opt-in; nothing runs unless you set a provider. Accepts one of four values:
+Selects which post-PR reviewer to use in review.md step 3 and the standalone `/gh-issue-driven:review` command. Default is `"none"` — review is opt-in; nothing runs unless you set a provider. Accepts one of four values:
 
 | Value | Behavior |
 |---|---|
@@ -59,7 +59,21 @@ Selects which post-PR reviewer to use in review.md step 5 and the standalone `/g
 | `"code-review"` | `/code-review` (official Claude Code plugin) — in-turn single-shot invocation. Posts a PR comment with findings. No polling loop. |
 | `"both"` | Runs `/code-review` first (in-turn, single-shot), then Copilot loop (async, iterative). Sequential, not parallel — `/code-review` completes before Copilot starts. |
 
-**Deprecated: `copilot.enabled`** — no longer consulted. Previously, when `review.provider` was absent, `copilot.enabled=false` forced `none`. As of this version the default is `none` regardless, and `copilot.enabled` is ignored. Migrate by setting `review.provider` explicitly (`"copilot"` restores the old auto-review behavior).
+**Removed: `copilot.enabled`** — no longer consulted and no longer part of the stamped template. Previously, when `review.provider` was absent, `copilot.enabled=false` forced `none`. The default is now `none` regardless. Migrate by setting `review.provider` explicitly (`"copilot"` restores the old auto-review behavior).
+
+**Interaction with the `no-copilot` flag**: The `no-copilot` flag on `/gh-issue-driven:ship` overrides `review.provider` to `"none"` for that invocation only. It does not modify the config file.
+
+**`/code-review` requirements**: The `/code-review` plugin must be installed. It requires an existing PR (invoked after step 12). It posts a PR comment rather than a structured verdict — the review command reads the comment and extracts actionable findings. Missing-plugin behavior: both `/gh-issue-driven:ship` and `/gh-issue-driven:review` warn and skip only the `/code-review` portion when it is not installed. If provider is `"code-review"`, the review step exits cleanly with a warning. If provider is `"both"`, Copilot still runs.
+
+**Draft PR compatibility**: `/code-review` works on draft PRs (reads `gh pr diff` directly). Copilot review on a draft PR is not reliable and will typically result in `silent_no_op` rather than a usable review outcome (see memory `85c3fd82`). If you need Copilot review, promote the PR to ready-for-review first. With provider set to `"both"` on a draft PR, `/code-review` can still run even if the Copilot portion does not. When `copilot.hitl_confirm_invocation` is `true` (default, see below), the HITL gate surfaces this caveat in the prompt text when the PR is draft, so the operator can preemptively decline and promote before re-entering via `/gh-issue-driven:review`.
+
+### Removed keys (accepted and ignored)
+
+`copilot.enabled`, `dry_run_env_var` and `gate2.yellow_continue_requires_confirm` are no longer part of the schema or the stamped template — no command reads them (`/ship` always asks on a yellow gate2 verdict unless `--autonomous`). Old config files that still carry them are accepted and the keys are ignored.
+
+### `gate1.primary` / `gate1.fallback` / `gate1.yellow_continue_requires_confirm`
+
+Read by `/gh-issue-driven:start`: `gate1.primary` (default `/claude-c-suite:ask`) is the first gate1 reviewer, `gate1.fallback` (default `/claude-c-suite:ceo`) is the escalation target when the primary declines, and `gate1.yellow_continue_requires_confirm` (default `true`) controls whether a yellow gate1 verdict asks for confirmation before the branch is created.
 
 ### Model-tier rubric (shared)
 
@@ -80,19 +94,13 @@ The one scope → model/effort rubric behind every `auto` model setting — `rev
 
 Default `"auto"`. One of `auto | haiku | sonnet | opus | fable` (or a full model id). Tier for the **fix-application subagent** that `/gh-issue-driven:review` dispatches to apply review findings. `auto` right-sizes by the PR's diff scope/risk through the shared rubric above (never to `fable`). Does not affect provider selection, the gate2 cascade, or `/code-review`.
 
-**Interaction with the `no-copilot` flag**: The `no-copilot` flag on `/gh-issue-driven:ship` overrides `review.provider` to `"none"` for that invocation only. It does not modify the config file.
-
-**`/code-review` requirements**: The `/code-review` plugin must be installed. It requires an existing PR (invoked after step 12). It posts a PR comment rather than a structured verdict — the review command reads the comment and extracts actionable findings. Missing-plugin behavior: both `/gh-issue-driven:ship` and `/gh-issue-driven:review` warn and skip only the `/code-review` portion when it is not installed. If provider is `"code-review"`, the review step exits cleanly with a warning. If provider is `"both"`, Copilot still runs.
-
-**Draft PR compatibility**: `/code-review` works on draft PRs (reads `gh pr diff` directly). Copilot review on a draft PR is not reliable and will typically result in `silent_no_op` rather than a usable review outcome (see memory `85c3fd82`). If you need Copilot review, promote the PR to ready-for-review first. With provider set to `"both"` on a draft PR, `/code-review` can still run even if the Copilot portion does not. When `copilot.hitl_confirm_invocation` is `true` (default, see below), the HITL gate surfaces this caveat in the prompt text when the PR is draft, so the operator can preemptively decline and promote before re-entering via `/gh-issue-driven:review`.
-
 ### `copilot.hitl_confirm_invocation`
 
 When `true` (default), `review.md` step 5a pauses before entering the Copilot polling loop and asks the operator via `AskUserQuestion` whether Copilot review should actually be invoked. The gate has three options: **Yes** (proceed to the loop, records `hitl_decision="confirmed"` and `hitl_confirmed_at=<now>`), **No** (skip the loop cleanly, records `exit_reason="hitl_declined"` and `hitl_decision="declined"`), **Retry** (re-present the prompt immediately — the plugin does not poll between re-emits).
 
 **Why it exists**: the `gh pr edit --add-reviewer @copilot` call is fire-and-forget and cannot be programmatically verified. Real failure modes (org permissions, Copilot billing/policy, Mode A/B toggle, manual comment-mention triggers, draft-PR unreliability) are not API-queryable. Instead of growing a detection matrix, the plugin asks the operator — who can see the PR — to confirm.
 
-**Skip conditions**: the gate is silently bypassed when `DRY_RUN` is set, when `REVIEW_PROVIDER` is not `copilot` or `both`, or when the prior state already has `review.copilot.hitl_confirmed_at` set (re-entry from a prior `/ship` or `/review` invocation that already confirmed — prevents double-prompting on resume).
+**Skip conditions**: the gate is silently bypassed when the prior state already has `review.copilot.hitl_confirmed_at` set (re-entry from a prior `/ship` or `/review` invocation that already confirmed — prevents double-prompting on resume). It is never reached under `dry-run` (a `/review` dry run is plan-only and exits first) or when `REVIEW_PROVIDER` is not `copilot` or `both` (the Copilot loop is skipped as a whole).
 
 **`silent_no_op` semantics** change with this gate: before v0.3.0, `silent_no_op` meant "Copilot was never detected — cause unknown". After v0.3.0, `silent_no_op` means "operator confirmed invocation (or gate was disabled) AND Copilot still did not respond" — a real anomaly signal. The decline path uses `hitl_declined` as a separate, intentional terminal state.
 
@@ -109,7 +117,7 @@ When **`reply_to_threads`** is `true` (default), the loop posts an in-thread rep
 
 When **`resolve_threads`** is `true` (default), the loop additionally **resolves actionable threads only** (via the GitHub GraphQL `resolveReviewThread` mutation — there is no REST endpoint for this). Non-actionable threads are deliberately **left open** so the reviewer can follow up.
 
-**Implementation notes**: thread IDs come from a GraphQL `pullRequest.reviewThreads` query (the polling JSON in review.md step 5b does not include inline threads). All reply/resolve calls are **best-effort** — a failure (e.g. insufficient permissions on a fork PR) logs a warning but never aborts the loop, since the fix itself is already pushed. Both behaviors are skipped entirely under `DRY_RUN`. Counts are recorded in state as `review.copilot.threads_replied` / `threads_resolved` and surfaced by `/gh-issue-driven:status`.
+**Implementation notes**: thread IDs come from a GraphQL `pullRequest.reviewThreads` query (the polling JSON in review.md step 5b does not include inline threads). All reply/resolve calls are **best-effort** — a failure (e.g. insufficient permissions on a fork PR) logs a warning but never aborts the loop, since the fix itself is already pushed. Neither runs under `dry-run` (a `/review` dry run exits before the loop). Counts are recorded in state as `review.copilot.threads_replied` / `threads_resolved` and surfaced by `/gh-issue-driven:status`.
 
 **Set `reply_to_threads` to `false`** to restore the legacy behavior (no per-thread replies; the loop just re-requests review). **Set `resolve_threads` to `false`** to reply without resolving (leave all threads for the reviewer to close).
 
@@ -284,7 +292,6 @@ Users without kagura-memory installed can ignore this field — recall is skippe
       "/claude-c-suite:qa-lead",
       "/claude-c-suite:cto"
     ],
-    "yellow_continue_requires_confirm": true,
     "green_continue_requires_confirm": true,
     "run_tests_before_gate2": false,
     "diff_scope_skip": {
@@ -302,7 +309,6 @@ Users without kagura-memory installed can ignore this field — recall is skippe
     "bug_milestone": "next"
   },
   "copilot": {
-    "enabled": true,
     "reviewer_login": "@copilot",
     "max_loops": 5,
     "poll_interval_sec": 60,
@@ -332,7 +338,6 @@ Users without kagura-memory installed can ignore this field — recall is skippe
     "default_group": "Other",
     "auto_close_milestone": false
   },
-  "dry_run_env_var": "GH_ISSUE_DRY_RUN",
   "propose": {
     "reviewer": "/claude-c-suite:ask",
     "pm_skill": "/claude-c-suite:pm",
@@ -398,13 +403,20 @@ Print `~/.claude/gh-issue-driven-config.json` (absolute path expansion: `$HOME/.
 
 ### Action: `<dotted.key>`
 
-If `$ARGUMENTS` is a non-empty string that doesn't match `show`, `init`, or `path`, treat it as a dotted JSON path. Use `jq` to read it from the merged effective config:
+If `$ARGUMENTS` is a non-empty string that doesn't match `show`, `init`, or `path`, treat it as a dotted JSON path `KEY`. Validate it first and reject anything else — the argument is never interpolated into the jq program, it is passed with `--arg`:
 
 ```bash
-jq -r ".$ARGUMENTS" <(merged-effective-config-json)
+[[ "$KEY" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] \
+  || { echo "error: invalid config key '$KEY' (expected a dotted path such as copilot.max_loops)" >&2; exit 2; }
+jq -r --arg k "$KEY" '
+  ($k | split(".")) as $p
+  | if (try (getpath($p[:-1]) | has($p[-1])) catch false)
+    then getpath($p)
+    else error("no such key: \($k)") end
+' <(merged-effective-config-json)
 ```
 
-If the key doesn't exist, print `null` and exit non-zero. If the key exists, print only the value (no quotes for strings, raw JSON for objects/arrays).
+If the key doesn't exist, jq prints `no such key: <key>` on stderr and exits non-zero. If the key exists, print only the value (no quotes for strings, raw JSON for objects/arrays); an existing key whose value is `null` (e.g. `memory.context_id`, `gate2.binary_gate`) prints `null` and exits 0. Keys with a hyphen (`tag.label_group_map.tech-debt`) work because the path is split on `.`, not parsed as a jq expression; keys that themselves contain a `.` or `/` (the `memory.context_id` per-repo entries) cannot be addressed this way — use `show`.
 
 ---
 

@@ -45,7 +45,8 @@ You are performing a release ceremony. Read each step carefully — the order ma
 - Set booleans from remaining tokens:
   - `DRY_RUN=true` if `dry-run` is present
   - `FORCE=true` if `force` is present
-- If a token matches `--notes-file=<path>`, extract `<path>` and store as `NOTES_FILE`. This overrides the auto-generated release notes in step 12.
+- If a token matches `--notes-file=<path>`, extract `<path>` and store as `NOTES_FILE` (default unset). It replaces the auto-generated release notes: step 6 does not compose and step 12 uses this file. Validate it now, before anything else runs: `[ -s "$NOTES_FILE" ] || { echo "error: --notes-file '$NOTES_FILE' does not exist or is empty"; exit 10; }`.
+- Remove any release-notes file left over from an earlier run, so step 12 can never publish stale notes: `rm -f /tmp/gh-issue-driven-release-notes.md` (also under `dry-run` — step 6 writes this scratch file in a dry run too; it is outside the repo).
 - Reject unknown flags with a clear error message listing valid flags: `dry-run`, `force`, `--notes-file=<path>`.
 
 ### 2. Load configuration
@@ -121,7 +122,7 @@ If any of these abort, suggest running `/gh-issue-driven:doctor`.
 Fetch all milestones:
 
 ```bash
-gh api repos/:owner/:repo/milestones?state=all --jq '.[] | {number, title, open_issues, closed_issues, state}'
+gh api --paginate "repos/:owner/:repo/milestones?state=all&per_page=100" --jq '.[] | {number, title, open_issues, closed_issues, state}'
 ```
 
 **If `VERSION` was provided** (from step 1):
@@ -139,15 +140,15 @@ git tag -l "v<VERSION>"
 git ls-remote --tags origin "refs/tags/v<VERSION>"
 ```
 
-If the tag exists locally or on remote, abort with `tag v<VERSION> already exists — cannot re-tag`. This is a hard error, not overridable by `--force` (force is for open-milestone issues, not re-tagging).
+If the tag exists locally or on remote, abort with `tag v<VERSION> already exists — cannot re-tag`. This is a hard error, not overridable by `force` (force is for open-milestone issues, not re-tagging).
 
 **Milestone readiness** (only when `MILESTONE` is not null):
 
 - If `MILESTONE.open_issues > 0`:
-  - List the open issues: `gh api repos/:owner/:repo/milestones/<number>/labels` is not available; instead:
+  - List the open issues:
 
     ```bash
-    gh issue list --milestone "<milestone_title>" --state open --json number,title --jq '.[] | "  - #\(.number) \(.title)"'
+    gh issue list --milestone "<milestone_title>" --state open --limit 500 --json number,title --jq '.[] | "  - #\(.number) \(.title)"'
     ```
 
   - If `FORCE`: print a loud warning listing the open issues, then continue.
@@ -160,28 +161,39 @@ Set `MILESTONE_ISSUES_CLOSED` = `MILESTONE.closed_issues` for step 5.
 
 Run lint **before** any file mutations. If lint fails, no files have been touched and the working tree stays clean.
 
+Run every check `.github/workflows/lint.yml` runs, in the same order (keep this list in sync with that workflow — when one changes, change both). A check whose file is absent is skipped:
+
 ```bash
 set -euo pipefail
-python3 .github/workflows/check-frontmatter.py
+for f in .claude-plugin/plugin.json .claude-plugin/marketplace.json; do jq empty "$f"; done
+test "$(jq -r '.version' .claude-plugin/plugin.json)" = "$(jq -r '.plugins[0].version' .claude-plugin/marketplace.json)"
+test "$(jq -r '.name' .claude-plugin/plugin.json)" = "$(jq -r '.plugins[0].name' .claude-plugin/marketplace.json)"
+[ ! -f .github/workflows/check-frontmatter.py ] || python3 .github/workflows/check-frontmatter.py
+[ ! -f tests/copilot-detection.sh ]   || bash tests/copilot-detection.sh
+[ ! -f tests/review-threads.sh ]      || bash tests/review-threads.sh
+[ ! -f tests/jq-sync-check.sh ]       || bash tests/jq-sync-check.sh
+[ ! -f tests/test_verdict_parser.py ] || python3 tests/test_verdict_parser.py
+[ ! -f tests/test_state_schema.sh ]   || bash tests/test_state_schema.sh
+[ ! -f tests/enum-sync-check.sh ]     || bash tests/enum-sync-check.sh
+[ ! -f tests/tier-sync-check.sh ]     || bash tests/tier-sync-check.sh
+[ ! -f tests/token-baseline-test.sh ] || bash tests/token-baseline-test.sh
+[ ! -f tests/token-baseline.sh ]      || bash tests/token-baseline.sh --check
 ```
 
-Auto-detect test runners (same logic as ship.md step 4):
-
-```bash
-[ -f tests/copilot-detection.sh ] && bash tests/copilot-detection.sh
-[ -f tests/jq-sync-check.sh ] && bash tests/jq-sync-check.sh
-```
-
-If any lint or test fails, abort. The operator must fix lint issues before releasing.
+If any check fails, abort. The operator must fix it before releasing.
 
 ### 6. Compose release notes
 
-Skip this step if `MILESTONE` is null (no milestone → no auto-generated notes). In that case, if the operator did not pass `--notes-file`, warn that the GitHub Release will have no body and ask via AskUserQuestion whether to continue or abort.
+Set `NOTES_SOURCE`, which step 12 reads:
+
+- `NOTES_FILE` is set (`--notes-file=<path>`, validated in step 1) → `NOTES_SOURCE="file"`. **Skip the rest of this step** — nothing is fetched or composed.
+- else `MILESTONE` is null (no milestone → no auto-generated notes) → warn that the GitHub Release will have no body and ask via AskUserQuestion whether to continue or abort. On continue, `NOTES_SOURCE="none"` and skip the rest of this step.
+- else → `NOTES_SOURCE="composed"`; compose as below.
 
 Fetch all closed issues in the milestone:
 
 ```bash
-gh issue list --milestone "<milestone_title>" --state closed \
+gh issue list --milestone "<milestone_title>" --state closed --limit 500 \
   --json number,title,labels,author,closedByPullRequestsReferences \
   --jq '.'
 ```
@@ -307,7 +319,7 @@ If `CHANGELOG.md` was newly created, it is included in the staging. If it alread
 git tag -a "v<VERSION>" -m "v<VERSION>"
 ```
 
-The `-a` flag creates an **annotated** tag (required for `--follow-tags` in step 11 to push it — lightweight tags created by `git tag` without `-a` are silently skipped by `--follow-tags`).
+The `-a` flag creates an **annotated** tag. Step 11 pushes it by name together with the branch.
 
 Verify:
 
@@ -319,42 +331,45 @@ git tag -l "v<VERSION>"
 
 **Skip this step entirely if `DRY_RUN` is true.**
 
-Push the commit and tag together using `--follow-tags` to avoid the partial-failure window of two separate pushes:
+Push the commit and the tag in **one atomic push** — either both refs land or neither does, so a rejected branch update can never leave an orphan tag on the remote:
 
 ```bash
-git push --follow-tags origin <DEFAULT_BRANCH>
+git push --atomic origin "<DEFAULT_BRANCH>" "v<VERSION>"
 ```
-
-`--follow-tags` pushes annotated tags that point to commits being pushed. Since step 10 created an annotated tag on HEAD, and HEAD is being pushed, the tag will be included.
 
 **If `git push` fails** (branch protection, network error, auth issue):
 
 - Do NOT retry automatically.
 - Print the error verbatim.
-- Note that the release commit and tag already exist locally.
-- For transient failures (network/auth), the operator may retry only the push with `git push --follow-tags origin <DEFAULT_BRANCH>`.
-- If the failure is due to branch protection (the error message contains "protected branch" or "required status check"), do **not** tell the operator to rerun `/gh-issue-driven:tag <version>` from the beginning, because steps 7–10 have already updated files, created the release commit, and created the local tag. Instead, suggest this recovery workflow:
-  1. Create a short-lived branch from the current local HEAD (the release commit created in step 9).
-  2. Push that branch and open a PR into `<DEFAULT_BRANCH>`.
-  3. Merge the PR.
-  4. Update the local checkout of `<DEFAULT_BRANCH>` to the merged commit.
-  5. Ensure the local tag `v<VERSION>` points at the merged commit. If the merge strategy produced a new commit (not fast-forward), delete the old local tag and recreate it on HEAD: `git tag -d v<VERSION> && git tag -a v<VERSION> -m "v<VERSION>"`.
-  6. Push the tag: `git push origin v<VERSION>`.
-  7. Continue to step 12 to create the GitHub Release. Do **not** rerun steps 7–10.
+- Note that the release commit and tag exist locally and that **nothing landed on the remote** (the push is atomic).
+- For transient failures (network/auth), the operator may retry only the push with the same command.
+- If the failure is due to branch protection (the error message contains "protected branch" or "required status check"), do **not** tell the operator to rerun `/gh-issue-driven:tag <version>` from the beginning, because steps 7–10 have already updated files, created the release commit, and created the local tag. Instead, suggest this recovery workflow — it needs no force-push and no reset:
+  1. Delete the local tag (it was never pushed and may end up pointing at the wrong commit): `git tag -d "v<VERSION>"`.
+  2. Create a release branch from the current local HEAD (the release commit from step 9) and push it: `git switch -c "release/v<VERSION>"` then `git push -u origin "release/v<VERSION>"`.
+  3. Open a PR from `release/v<VERSION>` into `<DEFAULT_BRANCH>` and merge it.
+  4. Fetch the merged result and check it carries the release: `git fetch origin "<DEFAULT_BRANCH>"`, then `git show "origin/<DEFAULT_BRANCH>:.claude-plugin/plugin.json" | jq -r .version` must print `<VERSION>`.
+  5. Tag the **merged commit** straight from the remote-tracking ref (whatever the merge strategy, no local branch update is needed) and push only the tag: `git tag -a "v<VERSION>" "origin/<DEFAULT_BRANCH>" -m "v<VERSION>"` then `git push origin "v<VERSION>"`.
+  6. Continue to step 12 to create the GitHub Release. Do **not** rerun steps 7–10.
+  7. Tell the operator that the local `<DEFAULT_BRANCH>` still holds the unpushed release commit: `git pull --ff-only origin <DEFAULT_BRANCH>` brings it in line when the PR was merged with a merge commit or fast-forward; after a squash or rebase merge the operator realigns it themselves — this command does not.
 - Exit without writing `RELEASE_URL` to the recap.
 
 ### 12. Create GitHub Release
 
 **Skip this step entirely if `DRY_RUN` is true.**
 
-```bash
-gh release create "v<VERSION>" \
-  --repo <REPO_FULL_NAME> \
-  --title "v<VERSION>" \
-  --notes-file /tmp/gh-issue-driven-release-notes.md
-```
+Pick the notes argument from step 6's `NOTES_SOURCE` — never pass a notes file that this run did not validate or write:
 
-If the operator passed `--notes-file=<path>` as a flag, use that path instead of the auto-generated one.
+```bash
+case "$NOTES_SOURCE" in
+  file)     NOTES_ARGS=(--notes-file "$NOTES_FILE") ;;                              # operator's --notes-file
+  composed) NOTES_ARGS=(--notes-file /tmp/gh-issue-driven-release-notes.md) ;;      # written by step 6
+  *)        NOTES_ARGS=(--notes "") ;;                                              # operator chose to release with no body
+esac
+gh release create "v<VERSION>" \
+  --repo "<REPO_FULL_NAME>" \
+  --title "v<VERSION>" \
+  "${NOTES_ARGS[@]}"
+```
 
 Capture the release URL from the output.
 
@@ -391,7 +406,7 @@ CHANGELOG.md  <created | updated>
 
 Milestone "<title>"
   closed issues: <N>
-  open issues:   <N>  (tagged with --force)
+  open issues:   <N>  (tagged with force)
   — or — no milestone found for this version
 
 Release Notes Preview (first 20 lines):
@@ -416,14 +431,15 @@ Stop. Do not continue running anything else.
 | Default branch behind remote | Abort. Tell the user to `git pull --ff-only`. |
 | `gh` not authed | Abort. Suggest `gh auth login` then `/gh-issue-driven:doctor`. |
 | Version not semver | Abort. Show the expected format `N.N.N`. |
-| Tag already exists (local or remote) | Abort. Hard error, not overridable by `--force`. |
+| Tag already exists (local or remote) | Abort. Hard error, not overridable by `force`. |
+| `--notes-file` path missing or empty | Abort in step 1, before any check or mutation. |
 | Milestone not found | Warn and continue — release notes will be empty unless `--notes-file` provided. |
 | Milestone has open issues | Abort with the list. Suggest `force` flag or closing remaining issues. |
 | Milestone has zero issues | Warn and ask for confirmation via AskUserQuestion. |
 | Manifests already out of sync | Abort. The operator must fix the version mismatch manually. |
 | Lint fails | Abort before any file mutations. Working tree stays clean. |
-| `git push` rejected by branch protection | Abort. Suggest creating a short-lived PR for the version-bump commit. |
-| `git push` fails (network/auth) | Abort. Note that commit+tag exist locally and can be retried. |
+| `git push` rejected by branch protection | Abort. Nothing landed (atomic push). Suggest the step-11 recovery: release branch → PR → merge → tag the merged commit. |
+| `git push` fails (network/auth) | Abort. Nothing landed (atomic push); commit+tag exist locally and the push can be retried. |
 | `gh release create` fails | Abort. Commit+tag are already pushed. Print `gh release create` command for manual retry. |
 | Version auto-detect finds 0 candidates | Abort. Ask the user to pass version explicitly. |
 | Version auto-detect finds 2+ candidates | Abort. List the candidates. Ask the user to pass version explicitly. |

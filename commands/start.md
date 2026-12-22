@@ -194,6 +194,8 @@ Dict-form name failures (not found, ambiguous) set the value to `null` and skip 
 
 Runs when step 2a found nothing usable for this repo: `context_id` is `null`/missing, the dict has neither a matching key nor `"*"`, or the legacy scalar placeholder `"gh-issue-driven-dev"` failed to resolve. Unreachable under `NO_MEMORY`.
 
+**Non-interactive guard.** When `AUTONOMOUS` or `DRY_RUN` is true, do **not** run this step: no prompt, no `create_context`, no config write. Log one line — `memory.context_id unresolved for <REPO_FULL_NAME>; skipping memory for this run (autonomous/dry-run — run /gh-issue-driven:start interactively once to bind a context)` — and set `NO_MEMORY=true` for the rest of this invocation (steps 4 and 7 are skipped and the state file records `no_memory: true`).
+
 **Goal**: let the user pick or create a Kagura Memory context, persist its UUID under this repo's key so the prompt never fires again here, and set the in-session value for step 7.
 
 1. **Call `mcp__kagura-memory__list_contexts`** (reuse the result from step 2a if already called during name resolution; otherwise call it now). If the call fails or kagura-memory is not installed, log `kagura-memory not available; recall will be skipped`, set in-session value to `null`, and return. Do NOT prompt.
@@ -263,7 +265,7 @@ Operational notes:
 - The auto-detect failure paths always set `null` and continue, regardless of `memory.skip_on_failure` (that key governs step 7's runtime recall errors only). `null` is the canonical "skip recall" sentinel, read by step 7 like `NO_MEMORY`.
 - The scalar → dict upgrade is one-way; remove `"*"` by hand to drop the catch-all.
 
-Built-in defaults (also see `/gh-issue-driven:config show`):
+Built-in defaults read by this command — an excerpt; `/gh-issue-driven:config` → "Built-in defaults" is the canonical, complete list (`lang`, `gate1.size_heuristic`, `followups.*`, … live there) and wins on any difference:
 
 ```json
 {
@@ -343,7 +345,7 @@ After all fetches complete, **sort `ISSUES` by issue number ascending** (so the 
 
 #### 6a. If `BRANCH_OVERRIDE` is set
 
-Use `BRANCH_OVERRIDE` as the branch name verbatim. Skip slug derivation and type detection. Set `BRANCH_TYPE` to the type derived from the primary issue's labels (for the state file), but the branch name itself is the operator's choice.
+Use `BRANCH_OVERRIDE` as the branch name verbatim and skip slug derivation. `BRANCH_TYPE` (for the state file) still comes from the labels, by 6b's type rule; only the branch name is the operator's choice. The collision check at the end of this step applies to an override too.
 
 #### 6b. Otherwise — derive the branch name
 
@@ -366,7 +368,7 @@ Use `BRANCH_OVERRIDE` as the branch name verbatim. Skip slug derivation and type
 - Single issue: `<primary_issue_number>-<type>/<slug>` (unchanged from v1)
 - Batch: `<lowest_issue_number>-batch/<slug>` (e.g. `4-batch/4-12-20-21`)
 
-**Check for collisions:**
+**Check for collisions** (both 6a and 6b):
 
 ```bash
 git show-ref --verify --quiet refs/heads/<branch> && BRANCH="<branch>-$(date -u +%Y%m%d)"
@@ -418,7 +420,7 @@ When the issue is **small**:
 - Set `GATE1_OUTPUT` to a one-paragraph synthetic markdown describing why the skip fired:
   ```
   Gate1 was skipped by the issue-size heuristic (gate1.size_heuristic).
-  Trigger: <labels matched: [...]>, body length <N> chars (<= <SMALL_BODY_MAX>).
+  Trigger: <labels matched: [...]>, body length <N> chars (small when < <SMALL_BODY_MAX>).
   No design review was performed. The implementer is responsible for surfacing
   any design risks during implementation or in the PR description.
   ```
@@ -542,7 +544,9 @@ the last `## Verdict:` line is what counts.
 
 ### 9. Gate 1 cascade — invoke `/ask` first
 
-> **Invoke the `/claude-c-suite:ask` skill via the Skill tool**, passing the gate1 prompt block from step 8 as input. Wait for the full markdown response before continuing.
+The two reviewer skills come from the effective config: `GATE1_PRIMARY = gate1.primary` (default `/claude-c-suite:ask`) and `GATE1_FALLBACK = gate1.fallback` (default `/claude-c-suite:ceo`). Below, `/ask` means `GATE1_PRIMARY` and `/ceo` means `GATE1_FALLBACK`; the labels stored in `GATE1_REVIEWER` / `GATE1_ESCALATED_TO` stay `ask` / `ceo` for the defaults and are the skill's short name (the text after the last `:`) for a custom skill.
+
+> **Invoke the `GATE1_PRIMARY` skill (default `/claude-c-suite:ask`) via the Skill tool**, passing the gate1 prompt block from step 8 as input. Wait for the full markdown response before continuing.
 
 Capture the full skill output as `ASK_OUTPUT`.
 
@@ -552,7 +556,7 @@ Scan `ASK_OUTPUT` for **all** lines matching `^\s*##\s*Verdict:\s*(green|yellow|
 
 - **If the last token is `decline`**: escalate.
 
-  > **Invoke the `/claude-c-suite:ceo` skill via the Skill tool**, passing the same gate1 prompt block plus this two-line footer:
+  > **Invoke the `GATE1_FALLBACK` skill (default `/claude-c-suite:ceo`) via the Skill tool**, passing the same gate1 prompt block plus this two-line footer:
   >
   > ```
   > (Escalated from /ask: <first 200 chars of ask output>)
@@ -565,11 +569,11 @@ Scan `ASK_OUTPUT` for **all** lines matching `^\s*##\s*Verdict:\s*(green|yellow|
 
 - **Otherwise** (the last token is `green`/`yellow`/`red`, or no structured line was found): use `ASK_OUTPUT` as `GATE1_OUTPUT`. Set `GATE1_REVIEWER="ask"` and `GATE1_ESCALATED_TO=null`. Step 11 re-scans the same lines with the same last-wins contract.
 
-If the `/ask` skill is not installed, fall back directly to `/ceo`. If both are missing, log a loud warning `gate1 skipped: claude-c-suite not installed`, set `GATE1_VERDICT="unknown"`, and continue (do not abort).
+If the `/ask` skill is not installed, fall back directly to `/ceo` (`GATE1_REVIEWER="ceo"`, `GATE1_ESCALATED_TO=null`). If both are missing, log a loud warning `gate1 skipped: no gate1 reviewer skill installed`, set `GATE1_VERDICT="unknown"`, `GATE1_REVIEWER="none"`, `GATE1_ESCALATED_TO=null`, `GATE1_KEY_SUGGESTIONS=[]` and `GATE1_OUTPUT="Gate1 did not run: no reviewer skill installed (gate1.primary / gate1.fallback). No design review was performed."`, and continue (do not abort) — skip step 11 and go to step 12.
 
 ### 11. Parse the gate1 verdict
 
-Parse `GATE1_VERDICT` from `GATE1_OUTPUT` using this two-step contract:
+Skip this step (and 11a) when step 10 already set `GATE1_VERDICT="unknown"` — there is no reviewer output to parse, and the heuristic must not turn it into `green`. Otherwise parse `GATE1_VERDICT` from `GATE1_OUTPUT` using this two-step contract:
 
 1. **Structured verdict line (canonical)**: scan for **all** lines matching `^\s*##\s*Verdict:\s*(green|yellow|red)\b` (case-insensitive); the **LAST** match wins, lowercased (`Green` / `GREEN` → `green`; trailing punctuation such as `## Verdict: green.` is fine).
 
@@ -582,9 +586,11 @@ Set `GATE1_VERDICT` accordingly (`decline` never reaches this step — step 10 a
 
 #### 11a. HITL confirmation on green verdict
 
-**Autonomous bypass**: when `AUTONOMOUS` is `true` (`red-only` or `unattended`; `attended` leaves `AUTONOMOUS=false` and prompts normally), still extract `GATE1_KEY_SUGGESTIONS` as described below (step 17a reuses it), then **skip the `AskUserQuestion` and continue to step 12** — log one line `autonomous(<level>): gate1 green auto-continued`.
+This sub-step applies only when `GATE1_VERDICT` is `green`; for any other verdict go straight to step 12.
 
-Otherwise this sub-step runs only when `GATE1_VERDICT` is `green` AND `gate1.green_continue_requires_confirm` is `true`, immediately after the verdict is parsed.
+**Autonomous bypass** (green only): when `AUTONOMOUS` is `true` (`red-only` or `unattended`; `attended` leaves `AUTONOMOUS=false` and prompts normally), still extract `GATE1_KEY_SUGGESTIONS` as described below (step 17a reuses it), then **skip the `AskUserQuestion` and continue to step 12** — log one line `autonomous(<level>): gate1 green auto-continued`.
+
+Otherwise the prompt below fires only when `gate1.green_continue_requires_confirm` is `true`, immediately after the verdict is parsed; when it is `false`, continue to step 12 without prompting.
 
 Print a short `Considerations:` block showing the gate1 summary:
 
@@ -604,20 +610,24 @@ When `lang != "en"`, localize only the rendered text — the Considerations bloc
 Invoke `AskUserQuestion`:
 
 - **Question**: `Gate1 is green. Continue with branch creation?`
-- **Option 1 — "Yes, continue"**: continue to step 13.
-- **Option 2 — "No, abort"**: immediately write a **partial state file** at the normal state-file path (`~/.claude/cache/gh-issue-driven/<branch-flat>.json`), using the same atomic temp+mv procedure defined in step 14, with at least `phase=started` and `gate1.verdict=green`, and explicitly record that no branch was created. After that write succeeds, exit cleanly.
-- **Option 3 — "I have feedback"**: print a one-line acknowledgement inviting the operator to type their note (`Got it — what's on your mind?`). Wait for the operator's next message. Respond to it conversationally — do not auto-launch any skill. After responding, re-present the same AskUserQuestion (options 1-3) so the operator makes an explicit Yes/No choice. Do NOT auto-continue to step 13 based on the model's judgment of whether the feedback was "minor" — the operator always gets the final say.
+- **Option 1 — "Yes, continue"**: continue to step 12 (whose green route runs 12a → 12b → 13).
+- **Option 2 — "No, abort"**: under `DRY_RUN`, write nothing and exit cleanly. Otherwise immediately write a **partial state file** at the normal state-file path (`~/.claude/cache/gh-issue-driven/<branch-flat>.json`), using the same atomic temp+mv procedure defined in step 14, with at least `phase=started` and `gate1.verdict=green`, and explicitly record that no branch was created. After that write succeeds, exit cleanly.
+- **Option 3 — "I have feedback"**: print a one-line acknowledgement inviting the operator to type their note (`Got it — what's on your mind?`). Wait for the operator's next message. Respond to it conversationally — do not auto-launch any skill. After responding, re-present the same AskUserQuestion (options 1-3) so the operator makes an explicit Yes/No choice. Do NOT auto-continue past this prompt based on the model's judgment of whether the feedback was "minor" — the operator always gets the final say.
 
 This sub-step also runs when `DRY_RUN` is `true` — the operator still sees the gate1 summary and confirms intent, even though step 13 (branch creation) will be skipped.
 
 ### 12. Verdict handling
 
-- **green** → continue silently to step 12a (or directly to step 13 if `WITH_PLAN=false`). (HITL was presented in step 11a if `gate1.green_continue_requires_confirm` is `true`, or auto-continued there when `AUTONOMOUS`.)
+Every route below that continues runs the same sequence: step 12a (only when `WITH_PLAN=true`) → step 12b (always) → step 13. "Continue" below means that sequence.
+
+- **green** → continue silently. (HITL was presented in step 11a if `gate1.green_continue_requires_confirm` is `true`, or auto-continued there when `AUTONOMOUS`.)
 - **yellow** →
-  - **When `AUTONOMOUS` is `true`**: auto-accept and continue to step 12a/13 — do **not** present the `AskUserQuestion`. Log one line `autonomous(<level>): gate1 yellow auto-accepted`. (The caller, e.g. `/objective`, records `yellow_auto_accepted += "gate1"` from the persisted verdict.)
-  - **Otherwise**: print the gate1 summary and ask the user via the AskUserQuestion tool: "Gate1 returned yellow. Continue with branch creation?" with options "Yes, continue" / "No, abort". On abort, exit cleanly with state `phase=started, gate1.verdict=yellow` (no branch created).
+  - **When `AUTONOMOUS` is `true`**: auto-accept and continue — do **not** present the `AskUserQuestion`. Log one line `autonomous(<level>): gate1 yellow auto-accepted`. (The caller, e.g. `/objective`, records `yellow_auto_accepted += "gate1"` from the persisted verdict.)
+  - **When `gate1.yellow_continue_requires_confirm` is `false`**: continue without prompting. Log one line `gate1 yellow auto-continued (gate1.yellow_continue_requires_confirm=false)`.
+  - **Otherwise**: print the gate1 summary and ask the user via the AskUserQuestion tool: "Gate1 returned yellow. Continue with branch creation?" with options "Yes, continue" / "No, abort". On "Yes", continue. On abort, exit cleanly with a partial state file `phase=started, gate1.verdict=yellow` (no branch created; same write as step 11a's Option 2) — under `DRY_RUN` write no state file.
+- **unknown** (step 10: no reviewer skill installed) → handled like yellow, with the wording `Gate1 did not run (no reviewer skill installed). Continue with branch creation?`: under `AUTONOMOUS` auto-accept and log `autonomous(<level>): gate1 unknown auto-accepted (no design review ran)`; when `gate1.yellow_continue_requires_confirm` is `false` continue with the matching log line; otherwise ask, and on abort write the partial state with `gate1.verdict=unknown` (none under `DRY_RUN`).
 - **red** →
-  - **`FORCE` is true** (e.g. `/objective` under `unattended`/`force` passes `force` alongside `--autonomous`) → log a loud warning and continue to step 12a/13. The red verdict is carried into the state file by the normal step-14 write.
+  - **`FORCE` is true** (e.g. `/objective` under `unattended`/`force` passes `force` alongside `--autonomous`) → log a loud warning and continue. The red verdict is carried into the state file by the normal step-14 write.
   - **`AUTONOMOUS` is true AND `FORCE` is false** (`red-only`, or `unattended` without `force`; `attended` takes the interactive path below) → **persist-and-return instead of aborting**: unless `DRY_RUN`, write a partial state file at the normal path (`~/.claude/cache/gh-issue-driven/<branch-flat>.json`, atomic temp+mv as in step 14) with `phase=started`, `gate1.verdict=red`, the full `gate1` block (reviewer/escalated_to/summary_path/ran_at), `worktree_path=null` and **no branch created** (the branch name is recorded; `git checkout -b` is not run), and save the gate1 markdown (step 15). Under `DRY_RUN` write neither file — just print the findings. In both cases print the reviewer's findings and **return control cleanly (exit 0)**. `/objective` step 5d depends on this: it reads `gate1.verdict=red` from the state file and runs its own red HITL. Log `autonomous(<level>): gate1 red — verdict persisted, returning control (no branch created)` (or `… returning control (dry-run, no state written)` under `DRY_RUN`).
   - **Otherwise** (interactive, not autonomous, not force) → abort with the reviewer's findings printed in full. Suggest "rerun with `force` flag once you have addressed the concerns". No state file is written (unchanged legacy behavior).
 
@@ -646,8 +656,8 @@ Verdict: <GATE1_VERDICT> (via <GATE1_REVIEWER>[, escalated to <GATE1_ESCALATED_T
 Produce an implementation plan that addresses the issue's acceptance criteria
 and incorporates the gate1 suggestions above. Follow the writing-plans skill
 conventions verbatim. The plan you produce in this conversation will be
-captured by the parent /start command and persisted to the start state file
-in step 14 — your output IS the durable artifact.
+captured by the parent /start command and persisted next to the start state
+file (step 14.5) — your output IS the durable artifact.
 ```
 
 The skill runs in-line (see the execution-model note under **Steps**): the plan appears in this conversation and the parent `/start` captures that markdown verbatim and writes it to disk in step 14.5.
@@ -702,10 +712,10 @@ DEFAULT_BRANCH=<from config>
 git fetch origin "$DEFAULT_BRANCH"
 ```
 
-**Probe for `superpowers` plugin** (same method as `commands/doctor.md`'s PMRP step 1 — `ls ~/.claude/plugins/cache/superpowers*` succeeds iff installed):
+**Probe for `superpowers` plugin** (same rule as `commands/doctor.md` — the marketplace layout `cache/<marketplace>/<plugin>/`, plus the legacy flat layout; non-empty output = installed):
 
 ```bash
-if ls -d ~/.claude/plugins/cache/superpowers* >/dev/null 2>&1; then
+if [ -n "$(ls -d ~/.claude/plugins/cache/*/superpowers ~/.claude/plugins/cache/superpowers* 2>/dev/null | head -1)" ]; then
   SUPERPOWERS_PRESENT=true
 else
   SUPERPOWERS_PRESENT=false
@@ -780,7 +790,7 @@ chmod 0700 ~/.claude/cache/gh-issue-driven
 
 `chmod 0700` is idempotent and keeps the state files (which carry issue metadata) user-only; `ship.md` step 10 asserts the same for the ship-only flow.
 
-Write `~/.claude/cache/gh-issue-driven/<branch>.json` using a temp file + atomic mv.
+Write `~/.claude/cache/gh-issue-driven/<branch-flat>.json` using a temp file + atomic mv.
 
 **v2 state schema** (used for both single-issue and batch invocations):
 
@@ -835,14 +845,14 @@ The `plan` block has this shape when `WITH_PLAN=true` and the plan was produced 
 Otherwise `plan` is JSON `null`. The plan markdown itself is written in step 14.5 (below) — this state field is just a pointer.
 
 Schema notes:
-- **`issues`**: every issue in input order — `number`, `title`, `url`, `labels`.
+- **`issues`**: every issue in ascending issue-number order (step 5's sort, so `issues[0]` is the primary issue) — `number`, `title`, `url`, `labels`.
 - **`issue_number` / `issue_title` / `issue_url`**: v1 aliases of `issues[0]` so `ship.md`, `status.md` and other v1-era readers keep working.
 - **`is_batch`**: `true` when `len(issues) > 1`.
 - **`worktree_path`**: from step 13b (the path superpowers returned, or the `.worktrees/<branch>` fallback); the JSON literal `null` without `--worktree`, like other nullable fields (`gate1.escalated_to`). `/gh-issue-driven:status` renders the `cd` hint from it.
 - **`plan`**: `{path, generator, generated_at}` when `--with-plan` produced output (step 14.5), else `null`. Schema-additive.
 - **`open_memos`**: the step-7 `OPEN_MEMOS` (`[]` when none or recall skipped). Read by `/ship` step 9a. Schema-additive — absent is equivalent to `[]`.
 - **`no_memory`**: `true` when `/start` ran with `no-memory`; `/ship` steps 9a, 12b and 14 read it and skip every memory read and write. Schema-additive — absent is equivalent to `false`.
-- **`gate1.reviewer`** also accepts the sentinel `"size-heuristic"` (step 7a) besides `"ask"` / `"ceo"`; readers treat unknown values as opaque labels.
+- **`gate1.reviewer`** also accepts the sentinels `"size-heuristic"` (step 7a) and `"none"` (step 10, no reviewer installed — `gate1.verdict` is then `"unknown"`) besides `"ask"` / `"ceo"`; readers treat unknown values as opaque labels.
 - **v1 state files** (no `issues`, `worktree_path`, `plan`) stay valid: readers check `issues` first and fall back to the aliases; absent `worktree_path` / `plan` is `null`.
 
 `<branch-flat>` is the branch name with `/` replaced by `-` so it works as a filename.
@@ -1066,4 +1076,4 @@ When `lang != "en"`, produce the AskUserQuestion question text, all three option
 
 ---
 
-> ⚠️ **AI-orchestrated**: This command runs reviewer skills, fetches the issue, and creates a git branch. It never pushes to remote, never modifies files outside `~/.claude/cache/gh-issue-driven/`. Use `dry-run` to preview without creating a branch.
+> ⚠️ **AI-orchestrated**: This command runs reviewer skills, fetches the issue, and creates a git branch. It never pushes to remote. Outside the repo it writes only `~/.claude/cache/gh-issue-driven/` and — once per repo, interactively, in step 2b — the `memory.context_id` entry of `~/.claude/gh-issue-driven-config.json`; inside the repo it creates the branch and, with `--worktree`, the `.worktrees/<branch>` directory. Use `dry-run` to preview without creating a branch.
