@@ -9,19 +9,28 @@ Thanks for your interest! This plugin is a thin orchestration layer over `gh`, `
   plugin.json            ← name, version, keywords
   marketplace.json       ← marketplace listing (version must stay in sync)
 commands/
-  start.md               ← Phase 1 orchestrator
-  ship.md                ← Phase 2 orchestrator + Copilot loop
-  doctor.md              ← read-only env check
-  config.md              ← config show/init/get
+  propose.md             ← Phase 0: draft and file an issue
+  start.md               ← Phase 1 orchestrator (gate1 + branch)
+  ship.md                ← Phase 2 orchestrator (gate2 + PR; delegates post-PR review)
+  review.md              ← post-PR review loop (Copilot / /code-review)
+  tag.md                 ← Phase 3 release ceremony
+  objective.md           ← Phase G: drive a whole milestone (start → implement → ship per issue)
+  doctor.md              ← mostly read-only env check
+  config.md              ← config show/init/get + the canonical shared prose (lang policy, model-tier rubric)
   status.md              ← state file pretty-printer
-.github/workflows/
-  lint.yml               ← CI: JSON syntax, version sync, frontmatter parse
-  check-frontmatter.py   ← used by lint.yml
+tests/                   ← fixture + sync tests run by lint.yml, and the token-baseline census
+  fixtures/
+.github/
+  copilot-instructions.md
+  workflows/
+    lint.yml             ← CI: JSON syntax, version/name sync, frontmatter parse, tests/
+    check-frontmatter.py ← used by lint.yml
 README.md / README.ja.md
+CHANGELOG.md             ← index of releases (updated by /tag)
 SECURITY.md / LICENSE / .gitignore
 ```
 
-There is intentionally no `scripts/` directory in v0.1.0 — every algorithm lives in the command markdown body. If a single command body grows past ~400 lines, that is the signal to extract a helper.
+There is intentionally no `scripts/` directory — every algorithm lives in the command markdown body. Command files are long by design, so size is tracked rather than capped: `tests/token-baseline.sh` keeps a per-file census (see below), and prose that several commands share (the `lang` policy, the model-tier rubric, config semantics) lives once in `commands/config.md` with a short summary in each command instead of being duplicated.
 
 ## Local development
 
@@ -36,13 +45,26 @@ jq empty .claude-plugin/marketplace.json
 test "$(jq -r .version .claude-plugin/plugin.json)" \
    = "$(jq -r .plugins[0].version .claude-plugin/marketplace.json)"
 
-# Frontmatter parses (matches CI)
+# Name sync
+test "$(jq -r .name .claude-plugin/plugin.json)" \
+   = "$(jq -r .plugins[0].name .claude-plugin/marketplace.json)"
+
+# Frontmatter parses (needs pyyaml)
 python3 .github/workflows/check-frontmatter.py
 
-# Command-file size census — informational table + drift vs snapshot (never fails)
-bash tests/token-baseline.sh --check
+# Fixture and sync tests — the same steps, in the same order, as .github/workflows/lint.yml
+bash tests/copilot-detection.sh
+bash tests/review-threads.sh
+bash tests/jq-sync-check.sh
+python3 tests/test_verdict_parser.py
+bash tests/test_state_schema.sh
+bash tests/enum-sync-check.sh
+bash tests/tier-sync-check.sh
+
 # Self-test for the census tool itself
 bash tests/token-baseline-test.sh
+# Command-file size census — informational table + drift vs snapshot (never fails)
+bash tests/token-baseline.sh --check
 ```
 
 To try the plugin in a sandbox without publishing:
@@ -121,13 +143,13 @@ bash tests/token-baseline.sh --update   # refresh the committed snapshot after a
 
 A few load-bearing principles that shape what gets accepted into `commands/`:
 
-- **Three phases, not four.** The plugin has exactly three user-facing phases: `/start` → `/ship` → `/tag`. When a feature adds a new capability to a phase, it lands as a **flag on the existing command**, not a new top-level command. For example, `/gh-issue-driven:start --worktree` (issue #62) is a flag, not a hypothetical `/gh-issue-driven:worktree` command — a new top-level command would fragment the mental model and break the `start → ship → tag` progression. New commands are reserved for genuinely new phases (like `/propose` and `/review`, which each represent a distinct phase of work).
+- **Three core phases; new commands only for new phases.** The per-issue pipeline has exactly three phases: `/start` → `/ship` → `/tag`. Around it sit `/propose` (phase 0 — file the issue), `/review` (the post-PR review loop `/ship` delegates to) and `/objective` (phase G — runs the pipeline over a whole milestone), plus the utilities `doctor` / `config` / `status`. When a feature adds a new capability to a phase, it lands as a **flag on the existing command**, not a new top-level command. For example, `/gh-issue-driven:start --worktree` (issue #62) is a flag, not a hypothetical `/gh-issue-driven:worktree` command — a new top-level command would fragment the mental model and break the `start → ship → tag` progression. New commands are reserved for genuinely new phases (like `/propose`, `/review` and `/objective`, which each represent a distinct phase of work).
 - **Plugin integration is opt-in, never required.** Integrations with other plugins (`superpowers`, `feature-dev`, `claude-c-suite`, `kagura-memory`) degrade to a safe fallback when the plugin is missing. Hard dependencies are limited to `gh`, `git`, `jq`, and (optionally) `python3`.
-- **Presence checks belong in one place.** If two commands need to answer the same "is plugin X installed?" question, they use the **same probe method** (see `commands/start.md` step 13b and `commands/doctor.md` step 11 for the `superpowers` example — both use `ls -d ~/.claude/plugins/cache/superpowers*`). Drift here silently produces inconsistent behavior.
+- **Presence checks belong in one place.** If two commands need to answer the same "is plugin X installed?" question, they use the **same probe method** (see `commands/start.md` step 13b and `commands/doctor.md` step 11 for the `superpowers` example — both use `ls -d ~/.claude/plugins/cache/*/superpowers ~/.claude/plugins/cache/superpowers* 2>/dev/null | head -1`, which covers the `cache/<marketplace>/<plugin>/<version>` layout and the legacy flat one). Drift here silently produces inconsistent behavior.
 
 ## Releasing
 
-Releases have two parts: the **release checklist** (dogfooding gate, below) and the mechanical tag-and-push ceremony (`/gh-issue-driven:tag` automates steps 1–5).
+Releases have two parts: the **release checklist** (dogfooding gate, below) and the mechanical tag-and-push ceremony (`/gh-issue-driven:tag` automates steps 1–6 of the manual path below).
 
 ### Release checklist — dogfooding gate
 
@@ -160,17 +182,16 @@ Variation release-to-release is fine — the point is a consistent minimum that 
 
 A dogfooding run **passes** when:
 
-1. It reaches `phase=done` in the state file (manual confirmation or merged), **or**
-2. It reaches `phase=pr_open` and the PR is subsequently merged before the release tag for that release is cut, **or**
-3. It stopped at a gate with an explicit maintainer override documented in the release notes ("gate2 yellow: <reason>, proceeding with --force").
+1. It reaches `phase=pr_open` and the PR is subsequently merged before the release tag for that release is cut, **or**
+2. It stopped at a gate with an explicit maintainer override documented in the release notes ("gate2 yellow: <reason>, proceeding with --force").
 
-A run that aborted at `phase=designed` or `phase=gated` without an override does **not** count — that is a checkbox, not evidence. The `phase` field is set by `/gh-issue-driven:start` and `/gh-issue-driven:ship`; `done` is the terminal value written by manual confirmation or merge, and `pr_open` is the phase after `/ship` creates the PR. See `commands/start.md`, `commands/ship.md`, and `commands/review.md` for the full phase state machine.
+A run that aborted at `phase=started`, `phase=designed` or `phase=gated` without an override does **not** count — that is a checkbox, not evidence. The `phase` field is set by `/gh-issue-driven:start` and `/gh-issue-driven:ship`, and the values they write are `started` (stopped at gate1, no branch), `designed` (`/start` finished), `gated` (gate2 ran) and `pr_open` (`/ship` created the PR — the last value any command writes; the merge itself is not recorded in the state file). See `commands/start.md`, `commands/ship.md`, and `commands/review.md` for the full phase state machine.
 
 #### Dogfooding recovery
 
 If a run aborts mid-flow (gate red, test failure, `silent_no_op`, branch protection block during `/tag`):
 
-- **Do NOT rerun from scratch** after `/gh-issue-driven:tag` steps 7–10 have mutated files. Re-running duplicates CHANGELOG entries, re-bumps manifests, and fails on tag collision. Recover from the point of failure step by step.
+- **Do NOT rerun from scratch** after `/gh-issue-driven:tag` steps 7–12 (manifest bump through GitHub Release) have mutated files. Re-running duplicates CHANGELOG entries, re-bumps manifests, and fails on tag collision. Recover from the point of failure step by step.
 - **Do** capture the failure state in the release notes: `Dogfooding run N — aborted at phase X, reason: Y`.
 - A failed dogfooding run does **not** automatically block the release. It requires maintainer judgment:
   - **Real regression** → fix the underlying issue, rerun the relevant dogfooding run, and only tag once it passes.
@@ -191,11 +212,12 @@ Once the dogfooding gate is satisfied, follow **one** of the two paths below.
 **Manual path** (when `/tag` is unavailable or you need a custom ceremony):
 
 1. Bump `version` in **both** `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (CI enforces sync).
-2. Update `CHANGELOG.md` with the new entry.
-3. Commit: `git commit -am "chore: release v<X.Y.Z>"`
-4. Tag and push: `git tag v<X.Y.Z> && git push origin main --tags`
-5. `gh release create v<X.Y.Z> --generate-notes`, then edit to paste the dogfooding evidence bundle.
-6. Marketplace auto-discovers the new version.
+2. Bump the static release badge (`img.shields.io/badge/release-v<X.Y.Z>-blue`) in `README.md` and `README.ja.md`.
+3. Update `CHANGELOG.md` with the new entry.
+4. Commit: `git commit -am "chore: release v<X.Y.Z>"`
+5. Tag (annotated — `--follow-tags` only pushes annotated tags) and push the commit and tag together: `git tag -a v<X.Y.Z> -m "v<X.Y.Z>" && git push --follow-tags origin main`
+6. `gh release create v<X.Y.Z> --generate-notes`, then edit to paste the dogfooding evidence bundle.
+7. Marketplace auto-discovers the new version.
 
 ## Code of conduct
 

@@ -1,8 +1,8 @@
 ---
-description: Phase 2 of gh-issue-driven — runs gate2 (audit + cso + qa-lead + cto in parallel), creates the PR (post-PR review is opt-in via /gh-issue-driven:review), and saves session knowledge to Kagura Memory.
+description: Phase 2 of gh-issue-driven — runs gate2 (cso + qa-lead + cto in parallel, plus an optional binary gate), creates the PR (post-PR review is opt-in via /gh-issue-driven:review), and saves session knowledge to Kagura Memory.
 arguments:
   - name: flags
-    description: "Optional space-separated flags: 'dry-run' (skip push/PR/loop), 'force' (bypass red advisor verdicts — does NOT bypass audit fail), 'no-copilot' (skip the post-PR review entirely — legacy alias for review.provider=none), 'draft' (open the PR as draft), 'resume' (skip steps 3-12, jump to review on an already-open PR), 'auto-skip' (skip gate2 advisors that don't apply to the diff scope — see `gate2.diff_scope_skip` config), '--review=<target>' (replace the gate2 advisor cascade with an alternate reviewer; initial target 'code-reviewer' → the feature-dev:code-reviewer agent), '--autonomous[=<level>]' (suppress the gate2 green/yellow HITL and the Copilot-invocation HITL for unattended operation — level is red-only|unattended|attended, bare flag means red-only; under red-only a red gate2 verdict is persisted to state and control returns to the caller without aborting; mainly used by /objective)."
+    description: "Optional space-separated flags: 'dry-run' (skip the push, PR creation, the delegated review and the session summary), 'force' (bypass red advisor verdicts — does NOT bypass audit fail), 'no-copilot' (skip the post-PR review entirely — legacy alias for review.provider=none), 'draft' (open the PR as draft), 'resume' (on an already-open PR: skip steps 3-12 and the session summary, and go to step 13 — which delegates to /gh-issue-driven:review when review.provider is not none, and otherwise only prints the opt-in hint), 'auto-skip' (skip gate2 advisors that don't apply to the diff scope — see `gate2.diff_scope_skip` config), '--review=<target>' (replace the gate2 advisor cascade with an alternate reviewer; initial target 'code-reviewer' → the feature-dev:code-reviewer agent), '--autonomous[=<level>]' (suppress the gate2 green/yellow HITL for unattended operation, and forward the level to the delegated /gh-issue-driven:review so it suppresses its own Copilot-invocation HITL — level is red-only|unattended|attended, bare flag means red-only; under red-only a red gate2 verdict is persisted to state and control returns to the caller without aborting; mainly used by /objective)."
     required: false
 ---
 
@@ -72,9 +72,10 @@ Later, when `PR_NUMBER` is captured from `gh pr create` output (step 12), valida
 
 This allow-list complements `start.md` step 1a (which validates issue/owner/repo at input time). Together they cover all user-controlled strings that reach bash interpolation.
 
-Load `~/.claude/cache/gh-issue-driven/<branch>.json`. If missing:
+Load the state file — `STATE_FILE=~/.claude/cache/gh-issue-driven/$(echo "$BRANCH" | tr '/' '-').json`, the one name every later step and snippet uses for it. If it exists, `SHIP_ONLY=false`. If missing, `SHIP_ONLY=true`:
 - Print `no gh-issue-driven state for this branch — running in ship-only mode`
-- Synthesize a minimal `STATE` from current branch + `gh pr list` (to detect if a PR already exists)
+- Synthesize a minimal `STATE` from current branch + `gh pr list` (to detect if a PR already exists); step 10 creates `STATE_FILE` from it
+- There is no issue: `ISSUE_NUM` / `ISSUE_TITLE` stay unset, `IS_BATCH=false`. The PR title is the last commit subject and the PR body has no `Closes` line (step 12)
 - Skip the gate1 summary in the PR body
 
 #### 1b. Extract issue data from state (v1/v2 compatibility)
@@ -85,6 +86,8 @@ When the state file is loaded, extract issue data with v1/v2 compatibility:
 - **If `state.issues` is absent** (v1): synthesize `issues = [{number: state.issue_number, title: state.issue_title, url: state.issue_url}]`. Set `IS_BATCH = false`.
 
 This ensures all downstream steps can use `state.issues` uniformly regardless of schema version.
+
+Also set `BRANCH_TYPE` from `state.branch_type` (when absent, the branch name's prefix before the first `/`). In ship-only mode (`SHIP_ONLY=true`) skip this sub-step — none of these variables exist.
 
 ### 2. Load configuration and parse flags
 
@@ -104,10 +107,10 @@ When `DRAFT` is `true`, the PR is created with `--draft`. `/ship` leaves it as a
 
 ### 2a. Resume checkpoint
 
-If `RESUME` is true, skip steps 3–12 and jump directly to step 13:
+If `RESUME` is true, skip steps 3–12 and jump directly to step 13. Resume re-enters the post-PR part of the flow on an existing PR: step 13 delegates to `/gh-issue-driven:review` when `REVIEW_PROVIDER` is not `none` (otherwise it only prints the opt-in hint), step 14 is skipped (the run that opened the PR already saved the session summary), and step 15 prints the recap:
 
 1. Read the state file. If missing, abort: `no state file found — resume requires a prior /gh-issue-driven:ship or /gh-issue-driven:start`.
-2. Verify `phase` is one of `pr_open`, `shipped`, `done`. If `phase` is `designed` or `gated`, abort: `PR not yet created (phase=<phase>). Run /gh-issue-driven:ship without resume to create the PR first.`
+2. Verify `phase` is `pr_open` — the phase step 12 writes once the PR exists (`shipped` / `done` are also accepted if an older state file carries them). If `phase` is `started`, `designed` or `gated`, abort: `PR not yet created (phase=<phase>). Run /gh-issue-driven:ship without resume to create the PR first.`
 3. Verify `pr.number` exists and is a positive integer. If missing, abort: `state file has no pr.number — the PR may not have been created.`
 4. Re-fetch the PR to confirm it still exists and is open:
 
@@ -120,8 +123,7 @@ PR_STATE=$(gh pr view "$PR_NUMBER" --json state -q .state 2>/dev/null || echo "U
 - `UNKNOWN` → warn and continue.
 
 5. Capture `PR_NUMBER`, `PR_URL`, `ISSUE_NUM`, `ISSUE_TITLE` from the state.
-6. Read `review.total_loops_run` from state (default `0`, also check legacy `copilot.loops_run` if `review` block absent).
-7. **Skip to step 13.** Do not execute steps 3–12.
+6. **Skip to step 13.** Do not execute steps 3–12.
 
 ### 3. Capture diff context
 
@@ -210,7 +212,7 @@ Determine `GATE2_MODE`:
 
 ### 5. Build the gate2 prompt block
 
-Construct one shared block all four reviewers will receive:
+Construct one shared block every gate2 reviewer will receive (the advisors, plus the binary gate when one is configured):
 
 ```
 # Gate 2 — Pre-PR review for issue #<num>
@@ -287,7 +289,7 @@ Set the synthetic gate2 state, mirroring `auto-skip`'s synthetic-verdict pattern
 - `AUDIT_VERDICT="skipped"` (no binary gate ran).
 - `gate2.reviewer="code-reviewer-agent"` (sentinel; state readers display it verbatim, same as the `diff-scope-skip` sentinel).
 - `ADVISOR_OUTS = {"code-reviewer-agent": CR_OUT}` and `ADVISOR_VERDICTS = {"code-reviewer-agent": "<green|red>"}` — so the recap, PR body, and `/gh-issue-driven:status` surface the single reviewer that ran.
-- For step 8a's Considerations block and step 9's recap, treat the **effective advisor list as `["code-reviewer-agent"]`** (display label `code-reviewer-agent`), and record `SKIPPED_ADVISORS = <full configured gate2.advisors list>` so status shows the cascade was bypassed by `--review=code-reviewer`.
+- For step 8a's Considerations block, the step-12 PR body and the step-15 recap, treat the **effective advisor list as `["code-reviewer-agent"]`** (display label `code-reviewer-agent`) — those three iterate the effective list, not the configured `gate2.advisors` — and record `SKIPPED_ADVISORS = <full configured gate2.advisors list>` so status shows the cascade was bypassed by `--review=code-reviewer`.
 
 Write `CR_OUT` verbatim to the gate2 markdown file (the same path the cascade writes). Then continue to **step 8a** (HITL when `GATE2_VERDICT="green"`); if `GATE2_VERDICT="red"`, fall through to step 9's verdict handling.
 
@@ -368,7 +370,7 @@ Compute `GATE2_VERDICT` from the collected verdicts:
 - else any yellow → `yellow`
 - else `green`
 
-If `ADVISOR_OUTS` is empty (no advisors configured or all skills unavailable), set `GATE2_VERDICT = "unknown"` and require `FORCE` to continue.
+If `ADVISOR_OUTS` is empty (no advisors configured or all skills unavailable), set `GATE2_VERDICT = "unknown"` and require `FORCE` to continue (step 9's `unknown` branch).
 
 #### 8a. HITL confirmation on green verdict
 
@@ -393,9 +395,9 @@ When `lang != "en"`, produce the Considerations block in the language specified 
 Invoke `AskUserQuestion`:
 
 - **Question**: `Gate2 is green. Proceed to PR creation?`
-- **Option 1 — "Yes, ship it"**: continue to step 10.
+- **Option 1 — "Yes, ship it"**: continue to step 9, whose green branch leads to step 9a. Never jump from here to step 10 — step 9a's `fix_now` check always runs before the state persist and the push.
 - **Option 2 — "No, abort"**: save state with `phase=gated` and exit cleanly.
-- **Option 3 — "I have feedback"**: print a one-line acknowledgement inviting the operator to type their note (`Got it — what's on your mind?`). Wait for the operator's next message. Respond to it conversationally — do not auto-launch any skill. After responding, re-present the same AskUserQuestion (options 1-3) so the operator makes an explicit Yes/No choice. Do NOT auto-continue to step 10 based on the model's judgment of whether the feedback was "minor" — the operator always gets the final say.
+- **Option 3 — "I have feedback"**: print a one-line acknowledgement inviting the operator to type their note (`Got it — what's on your mind?`). Wait for the operator's next message. Respond to it conversationally — do not auto-launch any skill. After responding, re-present the same AskUserQuestion (options 1-3) so the operator makes an explicit Yes/No choice. Do NOT auto-continue past this prompt based on the model's judgment of whether the feedback was "minor" — the operator always gets the final say.
 
 When `lang != "en"`, produce the question text and option labels in the language specified by `lang`.
 
@@ -403,18 +405,21 @@ This sub-step also runs when `DRY_RUN` is `true` — the operator still sees the
 
 ### 9. Verdict handling
 
-- **green** → continue silently to step 10. (HITL was presented in step 8a if `gate2.green_continue_requires_confirm` is `true`, or auto-continued there when `AUTONOMOUS`.)
+Every branch below that continues toward PR creation continues to **step 9a**, never straight to step 10.
+
+- **green** → continue silently to step 9a. (HITL was presented in step 8a if `gate2.green_continue_requires_confirm` is `true`, or auto-continued there when `AUTONOMOUS`.)
 - **yellow** →
-  - **When `AUTONOMOUS` is `true`**: auto-accept and continue to step 10 — do **not** present the `AskUserQuestion`. Log one line `autonomous(<level>): gate2 yellow auto-accepted`. (The caller, e.g. `/objective`, records `yellow_auto_accepted += "gate2"` from the persisted verdict.)
-  - **Otherwise**: print the per-reviewer summary table, then ask via AskUserQuestion: "Gate2 returned yellow. Continue with PR creation?" with options "Yes, ship it" / "No, abort". On abort, save state with `phase=gated` and exit cleanly.
+  - **When `AUTONOMOUS` is `true`**: auto-accept and continue to step 9a — do **not** present the `AskUserQuestion`. Log one line `autonomous(<level>): gate2 yellow auto-accepted`. (The caller, e.g. `/objective`, records `yellow_auto_accepted += "gate2"` from the persisted verdict.)
+  - **Otherwise**: print the per-reviewer summary table, then ask via AskUserQuestion: "Gate2 returned yellow. Continue with PR creation?" with options "Yes, ship it" / "No, abort". On "Yes", continue to step 9a. On abort, save state with `phase=gated` and exit cleanly.
+- **unknown** (no usable gate2 signal — step 8's empty `ADVISOR_OUTS`, or step 6c's agent error) → handled exactly like **red** below, with `unknown` in place of `red` in the messages and in the persisted `gate2.verdict`: `FORCE` proceeds with a loud warning, `AUTONOMOUS` without `FORCE` persists `gate2.verdict=unknown` and returns control, otherwise abort.
 - **red** →
-  - **`FORCE` is true** → log a loud warning and continue to step 10 (the red verdict is carried into the state file by step 10's normal write). Note `FORCE` still does **not** override a `gate2.binary_gate` `fail` — that path already hard-aborted in step 7 (persisting `gate2.verdict=red` before exit).
+  - **`FORCE` is true** → log a loud warning and continue to step 9a (the red verdict is carried into the state file by step 10's normal write). Note `FORCE` still does **not** override a `gate2.binary_gate` `fail` — that path already hard-aborted in step 7 (persisting `gate2.verdict=red` before exit).
   - **`AUTONOMOUS` is true AND `FORCE` is false** (reached when `--autonomous` is active without `force` — typically `red-only`; `attended` never reaches here because it leaves `AUTONOMOUS=false` and takes the interactive path below. Red must stop, but an unattended run cannot block on an interactive prompt) → **persist-and-return instead of aborting**: run step 10's state persist now (write `gate2.verdict=red`, `phase=gated`, the per-reviewer block, and the gate2 markdown), print the per-reviewer findings, then **return control cleanly (exit 0)** without creating the PR. This mirrors the binary-gate `fail` persist-before-exit behavior (step 7) and is the behavior `/objective` step 5c/5d depends on: it reads `gate2.verdict=red` from the state file and runs its in-loop red HITL rather than catching a non-verdict abort. Log `autonomous(<level>): gate2 red — verdict persisted, returning control (no PR created)`.
   - **Otherwise** (interactive, not autonomous, not force) → abort with the per-reviewer findings printed. (Unchanged legacy behavior — no PR created.)
 
 ### 9a. Route review follow-ups (canonical — `review.md` step 6a and `objective.md` step 5b/5c reuse it)
 
-Runs whenever step 9 continues toward PR creation. Every observation this branch does **not** already fix — gate2 output (`ADVISOR_OUTS`, `AUDIT_OUT`, `CR_OUT`) plus anything the implementer noticed this session and left alone — is data (trust boundary) and lands in exactly one bucket. Read `followups.memos_to_memory` (default `true`) and `followups.bug_milestone` (default `"next"`) from the effective config.
+Runs whenever step 9 continues toward PR creation — always, between step 9 and step 10; no verdict, flag or HITL answer skips it. Every observation this branch does **not** already fix — gate2 output (`ADVISOR_OUTS`, `AUDIT_OUT`, `CR_OUT`) plus anything the implementer noticed this session and left alone — is data (trust boundary) and lands in exactly one bucket. Read `followups.memos_to_memory` (default `true`) and `followups.bug_milestone` (default `"next"`) from the effective config.
 
 **Kagura Memory connection** (used here and in step 12b): the context `/start` step 2a resolves for this repo — resolve it the same way, without the step-2b prompt. No connection = context unresolved, the `kagura-memory` tools unavailable, or the state's `no_memory` flag set (`/start no-memory`; step 14 reads the same flag).
 
@@ -455,7 +460,7 @@ Update the state file:
   "skipped_advisors": ["<full_config_string>", ...],
   "diff_scope": "docs-only | mixed | null",
   "reviewer": "cascade | code-reviewer-agent",
-  "verdict": "<aggregate>",
+  "verdict": "green | yellow | red | unknown",
   "summary_path": "~/.claude/cache/gh-issue-driven/<branch-flat>.gate2.md",
   "ran_at": "<UTC ISO-8601>"
 },
@@ -539,7 +544,9 @@ This check has **no bypass flag** — not even `force` overrides it. The user mu
 Build the PR body from a template (use the issue title for the PR title):
 
 ```
-<if IS_BATCH:>
+<if SHIP_ONLY (no state file, so no issue):>
+<no Closes line at all>
+<else if IS_BATCH:>
 <for each issue in state.issues:>
 Closes #<issue.number>
 </for>
@@ -554,10 +561,10 @@ Closes #<issue_num>
 <key choices Claude can identify from the diff — file groupings, new dependencies, removed code>
 
 ## Pre-PR review summary
-- gate2 mode: <advisor-only | binary-gate (<skill name>)>
+- gate2 mode: <advisor-only | binary-gate (<skill name>) | code-reviewer-agent (--review=code-reviewer)>
 - audit: <pass | skipped | unknown>    ← see audit value semantics in commands/status.md
 - binary_gate: <configured skill name or "(none)">
-<for each advisor in ADVISORS (config order):>
+<for each advisor in the effective advisor list (ADVISORS in config order; the single "code-reviewer-agent" entry in code-reviewer-agent mode):>
 - <display_label>: <ADVISOR_VERDICTS[advisor]>
 </for>
 - gate1: <verdict> via /<reviewer>[, escalated to /ceo]
@@ -574,24 +581,35 @@ Full reviews are saved in the plugin cache:
 
 Notes on rendering the audit/binary_gate fields in the PR body:
 
-- `gate2 mode`: print `advisor-only` when `gate2.binary_gate` is null, otherwise `binary-gate (<skill name>)` with the configured skill name. This makes the gate2 mode explicit at the top of the summary so reviewers see immediately whether a binary gate was in play.
+- `gate2 mode`: print `code-reviewer-agent (--review=code-reviewer)` when `GATE2_MODE == "code-reviewer-agent"` (step 6c — no binary gate ran, so `audit` is `skipped`); otherwise `advisor-only` when `gate2.binary_gate` is null, or `binary-gate (<skill name>)` with the configured skill name. This makes the gate2 mode explicit at the top of the summary so reviewers see immediately whether a binary gate was in play.
 - `audit`: print the value from `AUDIT_VERDICT` (pass | skipped | unknown). The `fail` value never appears in PR bodies because step 7's hard-abort path exits BEFORE step 12's PR composer runs — fail = no PR.
 - `binary_gate`: print the configured skill name when non-null, or `(none)` when null. Even in advisor-only mode, recording the explicit `(none)` makes the PR body self-documenting about the gate2 mode.
-- Advisor lines: iterated from `ADVISORS` (config list order) with verdict looked up from `ADVISOR_VERDICTS`. Default skills show the stripped suffix as display label (e.g. `cso`); non-default skills show the full config string.
+- Advisor lines: iterated from the effective advisor list — `ADVISORS` (config list order) in cascade mode, the single `code-reviewer-agent` entry in code-reviewer-agent mode — with verdict looked up from `ADVISOR_VERDICTS`. Default skills show the stripped suffix as display label (e.g. `cso`); non-default skills show the full config string.
 
 Then create the PR:
 
 ```bash
-TITLE_TEMPLATE="<from config, default '{type}: {title} (#{number})'>"
+TITLE_TEMPLATE="<from config pr.title_template, default '{type}: {title} (#{number})'>"
+# STATE_FILE / SHIP_ONLY come from step 1a; BRANCH_TYPE, ISSUE_TITLE, ISSUE_NUM, IS_BATCH from step 1b.
 
-# For batch mode, derive issue numbers from state.issues and compose title
-if [ "$IS_BATCH" = "true" ]; then
+if [ "$SHIP_ONLY" = "true" ]; then
+  # No state file, so no issue or branch type: the title is the last commit subject.
+  TITLE=$(git log -1 --format=%s)
+elif [ "$IS_BATCH" = "true" ]; then
+  # For batch mode, derive issue numbers from state.issues and compose title
   ISSUE_NUMS_STR=$(jq -r '[.issues[].number | "#\(.)"] | join(", ")' "$STATE_FILE")
   # e.g. "#4, #12, #20, #21"
   TITLE="${BRANCH_TYPE}: batch ${ISSUE_NUMS_STR}"
 else
-  TITLE=$(printf "$TITLE_TEMPLATE" | sed "s|{type}|$BRANCH_TYPE|; s|{title}|$ISSUE_TITLE|; s|{number}|$ISSUE_NUM|")
+  # Plain parameter expansion — no sed, no printf format string — so '|', '&', '\' and '%'
+  # in an issue title are copied literally. bash 5.2+ would expand '&' in the replacement.
+  shopt -u patsub_replacement 2>/dev/null || true
+  TITLE=$TITLE_TEMPLATE
+  TITLE=${TITLE//\{type\}/$BRANCH_TYPE}
+  TITLE=${TITLE//\{title\}/$ISSUE_TITLE}
+  TITLE=${TITLE//\{number\}/$ISSUE_NUM}
 fi
+printf 'PR title: %s\n' "$TITLE"
 
 DRAFT_FLAG=""
 [ "$DRAFT" = "true" ] && DRAFT_FLAG="--draft"
@@ -640,19 +658,21 @@ A `duplicate_candidate` result names an existing memo. When the candidate still 
 
 ### 13. Post-PR review (delegated)
 
+**If `DRY_RUN`**: no PR was created, so there is nothing to review. Print `[DRY RUN] would delegate post-PR review to /gh-issue-driven:review (provider: <REVIEW_PROVIDER>)` when `REVIEW_PROVIDER != "none"` (otherwise the opt-in line below), do **not** invoke `/gh-issue-driven:review`, and continue to the next step.
+
 **If `REVIEW_PROVIDER == "none"`** (the default): print the PR URL and the line
 `Review is opt-in. Run /gh-issue-driven:review to start the review loop.`
 Then continue to the next step (session summary). No reviewer is requested and no loop runs.
 
-**If `REVIEW_PROVIDER != "none"`** (the user config set a provider, or `/objective` forwarded `--autonomous`):
+**If `REVIEW_PROVIDER != "none"`** (the user config set `review.provider` and `no-copilot` was not passed — `--autonomous` does not change the provider, it is only forwarded):
 
-> **Invoke `/gh-issue-driven:review` via the Skill tool**, passing the PR number explicitly and forwarding `--autonomous=<AUTONOMOUS_LEVEL>` (when set) and `dry-run` (when `DRY_RUN`). `/gh-issue-driven:review` runs the post-PR review loop, writes the `review.*` state block, and returns.
+> **Invoke `/gh-issue-driven:review` via the Skill tool**, passing the PR number explicitly and forwarding `--autonomous=<AUTONOMOUS_LEVEL>` (when set). `/gh-issue-driven:review` runs the post-PR review loop, writes the `review.*` state block, and returns.
 
 Read the loop outcome (`review.copilot.exit_reason`, `review.provider`, loop counts) back from the state file for the recap. `/ship` does **not** write the `review.*` block itself — `/gh-issue-driven:review` owns it. (`/ship` never pushes to the default branch and never force-pushes — unchanged.)
 
 ### 14. Save the session summary to memory
 
-Skip if `DRY_RUN`, or the state's `no_memory` is `true` (`/start no-memory`).
+Skip if `DRY_RUN`, or `RESUME` (the state file has no "summary saved" field, and the run that opened the PR already saved one — a resume must not write a second), or the state's `no_memory` is `true` (`/start no-memory`).
 
 > **Invoke the `/kagura-memory:session-summary` skill via the Skill tool**, passing a payload that includes:
 > - Issue link and title
@@ -668,14 +688,14 @@ Skip if `DRY_RUN`, or the state's `no_memory` is `true` (`/start no-memory`).
 
 ```
 [DRY RUN] (only if dry-run)
-[RESUME] (only if resume — steps 3-12 were skipped)
+[RESUME] (only if resume — steps 3-12 and 14 were skipped)
 PR      <PR_URL>
         Title: <pr title>
         State: <draft|open>
 
 Gate2   <aggregate verdict>
         - audit: <pass|skipped|unknown>
-        <for each advisor in ADVISORS (config order):>
+        <for each advisor in the effective advisor list (ADVISORS in config order; the single "code-reviewer-agent" entry in code-reviewer-agent mode):>
         - <display_label>: <ADVISOR_VERDICTS[advisor]>
         </for>
         <if resume and gate2 verdicts are present in state:>
@@ -683,6 +703,7 @@ Gate2   <aggregate verdict>
         </if>
 
 Review  <if REVIEW_PROVIDER == "none":>opt-in — run /gh-issue-driven:review
+        <else if DRY_RUN:>(dry-run: would delegate to /gh-issue-driven:review)
         <else (read from the review.* state block written by /gh-issue-driven:review):>
         provider: <review.provider>, exit_reason: <review.copilot.exit_reason>, loops: <review.total_loops_run>
 
@@ -691,6 +712,7 @@ Follow-ups  bugs: #<n> (<milestone>) …   memos: <n> saved, <n> resolved, <n> n
 
 Memory  session summary saved
         — or — kagura-memory not installed; skipped
+        — or — (resume: saved by the run that opened the PR)
 
 Next steps:
   - Run /gh-issue-driven:review to drive more review iterations
@@ -707,6 +729,7 @@ Stop. Do not continue running anything else.
 | `gate2.binary_gate` is configured AND the skill returns `fail` | HARD ABORT. Not even FORCE bypasses this. |
 | `gate2.binary_gate` is configured AND the skill is unavailable / errors out | Treat the binary gate as `unknown` (not pass) and require FORCE to continue. |
 | Advisor reviewer skill missing | Slot becomes `unknown`, gate2 degrades to whichever advisor skills did respond. |
+| Gate2 aggregate is `unknown` (no advisor returned, or the `--review=code-reviewer` agent errored) | Handled like red (step 9): `force` proceeds; `--autonomous` without `force` persists `gate2.verdict=unknown` and returns control; otherwise abort. |
 | Working tree dirty | Abort. List dirty files. Tell user to commit or stash. |
 | Diff is empty | Abort with `nothing to ship`. |
 | `git push` fails | Save state at `phase=gated`, instruct user to retry. |
@@ -716,7 +739,7 @@ Stop. Do not continue running anything else.
 | Bug milestone unclear | Ask the user; under `--autonomous`, list the bug in the PR body as not filed. |
 | `review.provider != none` (post-PR review requested) | Delegate to `/gh-issue-driven:review` (step 13). Its own Failure modes table covers the loop-specific cases (silent_no_op, HITL decline, tests-fail-mid-loop, max-loops, `/code-review` not installed). |
 | `resume` with no state file | Abort. Suggest running `/gh-issue-driven:ship` without resume first. |
-| `resume` with `phase < pr_open` | Abort. PR not yet created. Run ship without resume to create it. |
+| `resume` with `phase` `started` / `designed` / `gated` | Abort. PR not yet created. Run ship without resume to create it. |
 | `resume` with merged/closed PR | Abort with clear message. |
 
 ---

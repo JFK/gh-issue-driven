@@ -10,7 +10,7 @@
 
 `gh-issue-driven` is a [Claude Code](https://claude.com/claude-code) plugin — but think of it as an **orchestration harness**: a thin meta-layer that wires Claude Code's own skills and agents (design advisors, memory recall, `/code-review`, Copilot) into one governed, repeatable issue → release pipeline with a human-in-the-loop checkpoint at every phase boundary. It's **not** a code generator or a single command — it's the layer that *coordinates* those skills with governance gates and memory.
 
-It turns "I'm starting work on issue #142" into a single, repeatable three-phase workflow:
+It turns "I'm starting work on issue #142" into a single, repeatable workflow — three core phases (`start` → `ship` → `tag`), with `propose` in front to file the issue and `objective` to drive a whole milestone:
 
 ```mermaid
 graph LR
@@ -46,7 +46,8 @@ The whole flow is bracketed by `kagura-memory` `session-start` and `session-summ
 ## 60-second quickstart
 
 ```text
-# Step 0 — one-time, in your repo's GitHub Settings page:
+# Step 0 — ONLY if you enable the Copilot reviewer (review.provider = "copilot" or "both";
+#   the default is "none", in which case skip this step). One-time, in your repo's GitHub Settings page:
 #   Settings → Code review → ☑ Automatic Copilot code review
 #   URL: https://github.com/<owner>/<repo>/settings/code-review
 #   This makes the Copilot review loop work on any gh CLI version.
@@ -66,12 +67,12 @@ The whole flow is bracketed by `kagura-memory` `session-start` and `session-summ
 /plugin marketplace add kagura-ai/memory-cloud       # session-start/summary + recall
 /plugin install kagura-memory@kagura-memory-cloud
 
-# Optional (reserved for v0.2 deep-review modes):
+# Optional (extra reviewer skills — nothing uses them by default; add them to gate2.advisors if you want them):
 /plugin marketplace add JFK/claude-phd-panel-plugin
 /plugin install claude-phd-panel@claude-phd-panel
 
 # In a repo:
-/gh-issue-driven:doctor          # one-time environment check (will prompt to confirm Step 0)
+/gh-issue-driven:doctor          # one-time environment check (asks about Step 0 only when the Copilot reviewer is enabled)
 /gh-issue-driven:start 142       # phase 1 (single issue)
 /gh-issue-driven:start 4 12 20   # or batch multiple issues into one branch
 # ... implement, then /code-review to review the diff ...
@@ -81,7 +82,7 @@ The whole flow is bracketed by `kagura-memory` `session-start` and `session-summ
 /gh-issue-driven:tag 0.3.0           # phase 3 execute (release ceremony)
 ```
 
-> **Why Step 0 matters**: GitHub's "Automatic Copilot code review" repo setting auto-requests Copilot's review on every PR open and every push, making the loop self-sustaining on any `gh` version. Without it, the plugin falls back to `gh pr edit --add-reviewer @copilot`, which **silently no-ops** on `gh < 2.88.0` (see [#15](https://github.com/JFK/gh-issue-driven/issues/15)). `/gh-issue-driven:doctor` will prompt you to confirm Step 0 once per 7 days per repo and hard-fail if neither path is available.
+> **Why Step 0 matters (Copilot reviewer only)**: post-PR review is opt-in (`review.provider` defaults to `none`), so none of this applies until you set the provider to `copilot` or `both`. GitHub's "Automatic Copilot code review" repo setting auto-requests Copilot's review on every PR open and every push, making the loop self-sustaining on any `gh` version. Without it, the plugin falls back to `gh pr edit --add-reviewer @copilot`, which **silently no-ops** on `gh < 2.88.0` (see [#15](https://github.com/JFK/gh-issue-driven/issues/15)). When the Copilot reviewer is enabled, `/gh-issue-driven:doctor` prompts you to confirm Step 0 once per 7 days per repo and hard-fails if neither path is available; with `review.provider` at `none` or `code-review` it prints an informational line and neither prompts nor fails.
 
 ---
 
@@ -89,13 +90,13 @@ The whole flow is bracketed by `kagura-memory` `session-start` and `session-summ
 
 | Command | Phase | What it does |
 |---|---|---|
-| `/gh-issue-driven:start <issue...> [flags]` | 1 | Fetch issue(s), run gate 1, print an advisory `Recommended:` model/effort profile (change it with `/model`), create branch. Pass multiple IDs to batch. Flags: `dry-run`, `force`, `no-memory`, `--branch=<name>`, `--autonomous[=<level>]` (suppress green/yellow HITL for unattended runs; used by `/objective`). |
-| `/gh-issue-driven:ship [flags]` | 2 | Run gate 2, create PR, save session memory. Post-PR review is opt-in (`review.provider`, default `none`); when configured, `/ship` **delegates** the review loop to `/gh-issue-driven:review`. Flags: `dry-run`, `force`, `no-copilot`, `draft`, `auto-skip`, `--review=code-reviewer`, `--autonomous[=<level>]` (suppress green/yellow + review-invocation HITL for unattended runs; used by `/objective`). |
-| `/gh-issue-driven:review [flags]` | 2 | **Canonical home of the post-PR review loop** — drive (or re-run) review on an already-open PR (Copilot, `/code-review`, or both, per `review.provider`). Re-entrant by design. Flags: `dry-run`, `force`, `--autonomous[=<level>]`. |
-| `/gh-issue-driven:tag <version> [flags]` | 3 | Release ceremony: compose release notes, bump manifests, update `CHANGELOG.md`, commit, annotated-tag, push, create GitHub Release. Flags: `dry-run`, `force`, `--notes-file=<path>`. |
+| `/gh-issue-driven:start <issue...> [flags]` | 1 | Fetch issue(s), run gate 1, print an advisory `Recommended:` model/effort profile (change it with `/model`), create branch. Pass multiple IDs to batch. Flags: `dry-run`, `force`, `no-memory`, `--worktree`, `--branch=<name>`, `auto-size`, `--with-plan`, `--parallel`, `--autonomous[=<level>]` (suppress green/yellow HITL for unattended runs; used by `/objective`). |
+| `/gh-issue-driven:ship [flags]` | 2 | Run gate 2, create PR, save session memory. Post-PR review is opt-in (`review.provider`, default `none`); when configured, `/ship` **delegates** the review loop to `/gh-issue-driven:review`. Flags: `dry-run`, `force`, `no-copilot`, `draft`, `resume`, `auto-skip`, `--review=code-reviewer`, `--autonomous[=<level>]` (suppress green/yellow + review-invocation HITL for unattended runs; used by `/objective`). |
+| `/gh-issue-driven:review [flags]` | 2 | **Canonical home of the post-PR review loop** — drive (or re-run) review on an already-open PR (Copilot, `/code-review`, or both, per `review.provider`). Re-entrant by design. Flags: `dry-run`, `--autonomous[=<level>]`; an explicit PR number (`#<n>` or `<n>`) may be passed, otherwise it is read from the state file. |
+| `/gh-issue-driven:tag <version> [flags]` | 3 | Release ceremony: run all CI checks locally before tagging, compose release notes, bump manifests, update `CHANGELOG.md`, commit, annotated-tag, push the commit and tag atomically, create GitHub Release. Flags: `dry-run`, `force`, `--notes-file=<path>`. |
 | `/gh-issue-driven:propose <description> [flags]` | 0 | Draft and file a new issue: dedup check, quality review, PM enrichment, HITL confirmation. Flags: `dry-run`, `force`. |
 | `/gh-issue-driven:objective <milestone> [flags]` | G | **Drive a whole milestone to PR**: for each open issue, run `start` → implement (TDD + a cheap inner-review pass over the diff on the `auto` tier of the model-tier rubric) → `ship` (gate2 + PR + session-summary; post-PR review opt-in), checkpointing to resumable state between issues. Gates on **red** verdicts (HITL); green/yellow auto-continue. Forwards `--autonomous=<goal.autonomy>` to the delegated `start`/`ship`, so under `red-only`/`unattended` their green/yellow + review-invocation prompts are suppressed and the green/yellow path runs fully unattended (#74). Never merges, never pushes to the default branch. Cost control: post-PR review is opt-in via `review.provider` (default `none`) or the per-run `no-copilot` flag; the fix-application model is right-sized via `review.model` (default `auto`); the inner-review model is selectable via `goal.inner_review.model` (default `auto`) or `review-model=<tier>`. Flags: `dry-run`, `force`, `resume`, `no-copilot`, `review-model=<tier>`. |
-| `/gh-issue-driven:doctor [verbose\|fix]` | — | Read-only environment health check. |
+| `/gh-issue-driven:doctor [verbose\|fix]` | — | Environment health check. Mostly read-only: it never touches the repo; its only writes are its own Copilot-setup confirmation cache under `~/.claude/cache/gh-issue-driven/`. |
 | `/gh-issue-driven:config [show\|init\|path\|<key>]` | — | Show effective config or stamp a fresh template. |
 | `/gh-issue-driven:status [<branch>\|all\|proposals]` | — | Show gh-issue-driven state for a branch (or all branches, or saved proposals). |
 
@@ -155,11 +156,11 @@ Runs **after** the PR has been merged into the default branch and the milestone 
 
 1. **Pre-flight**: default branch? clean worktree? up-to-date with remote?
 2. **Milestone readiness**: the milestone matching the version has no open issues (or `force` to override with a loud warning).
-3. **Lint + tests**: `check-frontmatter.py` and any `tests/*.sh` run before touching files.
+3. **Lint + tests**: the same checks CI runs (`lint.yml` — frontmatter lint plus the `tests/` scripts) run locally before touching files.
 4. **Compose release notes**: milestone's closed issues are grouped by label (`bug` → "Bug Fixes", `enhancement` → "Enhancements", etc. via `tag.label_group_map`) with an auto-generated "Full Changelog" compare link.
-5. **Bump manifests**: `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` via the Edit tool (not sed — for traceability). Fails loud if the two files are out of sync before the bump.
+5. **Bump manifests**: `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` via the Edit tool (not sed — for traceability). Fails loud if the two files are out of sync before the bump. The static release badge in `README.md` / `README.ja.md` is bumped in the same pass (best-effort).
 6. **Update `CHANGELOG.md`**: prepend a dated entry linking to the GitHub Release page.
-7. **Commit**: `chore: release v<version>` (the three release files only).
+7. **Commit**: `chore: release v<version>` (the release files only — the two manifests, `CHANGELOG.md`, and the two READMEs when their badge changed).
 8. **Annotated tag**: `git tag -a v<version>` (annotated is required so `--follow-tags` picks it up).
 9. **Push**: `git push --follow-tags origin <default_branch>` — commit and tag together, no partial-failure window.
 10. **Create GitHub Release**: `gh release create v<version> --notes-file ...` using the composed notes.
@@ -187,7 +188,7 @@ Rules:
 - **Last-wins**: if multiple `## Verdict:` lines appear in the response, the **last** occurrence is used (so reviewers can naturally write "at first I thought red, but actually green").
 - **Case insensitive**: `Green` / `green` / `GREEN` all normalize to `green`.
 - **Trailing punctuation tolerated**: `## Verdict: green.` is accepted (`\b<token>\b` regex).
-- **Heuristic is fallback only**: if no structured line is present, a keyword heuristic runs and emits a `verdict_parser=heuristic` warn log so its usage can be tracked toward eventual removal in v0.4.
+- **Heuristic is fallback only**: if no structured line is present, a keyword heuristic runs and emits a `verdict_parser=heuristic` warn log so its usage can be tracked toward eventual removal.
 - **`decline` is gate1-routing-only**: it's a valid value on the same `## Verdict:` line for gate1 responses, not a separate channel. Free-form mentions of "decline" inside the analysis body are reviewer reasoning, not routing signals.
 
 If you maintain a `claude-c-suite` or `claude-phd-panel` reviewer skill, emitting this line on every reviewer response is the cleanest integration.
@@ -201,7 +202,7 @@ If you maintain a `claude-c-suite` or `claude-phd-panel` reviewer skill, emittin
 ### Two paths, same flag
 
 - **With `superpowers` plugin installed**: delegates to `superpowers:using-git-worktrees`, which performs smart directory selection outside the repo (typically a sibling path).
-- **Without `superpowers`**: fallback creates `.worktrees/<branch>` inside the repo. The directory should be gitignored via `/.worktrees/`; running `/gh-issue-driven:doctor fix` prints an idempotent `try:` command to append that entry, which the operator runs manually (doctor itself is read-only and never edits files). When combined with `--branch=<override>`, the fallback places the worktree at `.worktrees/<override>`.
+- **Without `superpowers`**: fallback creates `.worktrees/<branch>` inside the repo. The directory should be gitignored via `/.worktrees/`; running `/gh-issue-driven:doctor fix` prints an idempotent `try:` command to append that entry, which the operator runs manually (doctor never edits repo files). When combined with `--branch=<override>`, the fallback places the worktree at `.worktrees/<override>`.
 
 In both cases, the `start` recap prints a `cd <worktree-path>` hint so you land in the new worktree on your next shell prompt.
 
@@ -366,7 +367,7 @@ Key options:
 
 | Key | Default | Notes |
 |---|---|---|
-| `default_branch` | `main` | The branch `start` and `ship` use as the base. |
+| `default_branch` | `main` | Read by `/start` (the base the feature branch is cut from) and `/tag` (the branch a release must be on). `/ship` and `/review` do not read it — they ask GitHub for the repo's default branch (`gh repo view`). |
 | `branch.type_label_map` | bug/fix/feature/... → fix/feat/... | How issue labels become branch type prefixes. |
 | `memory.context_id` | `null` (auto-detect) | Kagura Memory context for recall. Accepts `null` (auto-detect per repo), a **dict** keyed by `owner/repo` (e.g. `{"JFK/gh-issue-driven": "<uuid>", "*": "<uuid>"}` — `"*"` is a wildcard fallback), or a legacy scalar UUID/name. On first `/start` in a repo, the user is prompted to select or create a context; the choice is persisted under the repo's key. See `/gh-issue-driven:config show` for the full semantics. |
 | `gate1.primary` | `/claude-c-suite:ask` | First reviewer in the gate1 cascade. |
@@ -379,7 +380,7 @@ Key options:
 | `review.model` | `auto` | Right-sizes the model that **applies review fixes** (`auto`\|`haiku`\|`sonnet`\|`opus`\|`fable`, or a full model id). `auto` picks a tier from the diff's scope through the shared model-tier rubric in `/gh-issue-driven:config` — never `fable`, which is opt-in only. |
 | `followups.memos_to_memory` | `true` | Save review memos to Kagura Memory and look up open memos for the changed files at `/ship`. `false` lists memos in the PR body instead. |
 | `followups.bug_milestone` | `next` | Milestone for bug issues filed from review findings — `next` or `current`. |
-| `copilot.enabled` | _(deprecated)_ | No longer consulted — use `review.provider` instead. |
+| `copilot.enabled` | _(removed)_ | No longer part of the schema — use `review.provider` instead. Old config files that still carry it (or `dry_run_env_var`, `gate2.yellow_continue_requires_confirm`) are accepted and the keys are ignored. |
 | `copilot.max_loops` | `5` | Maximum review iterations. |
 | `copilot.poll_interval_sec` | `60` | Time between `gh pr view` polls. |
 | `copilot.max_wait_sec` | `900` | Max wait per loop iteration (15 min). |
@@ -449,8 +450,11 @@ Plus full reviewer output:
 | `jq` | yes | JSON parsing in command bodies |
 | `python3` | recommended | helper for some checks |
 | [`claude-c-suite`](https://github.com/JFK/claude-c-suite-plugin) | recommended | gate1 + gate2 reviewers (degrades gracefully) |
-| [`claude-phd-panel`](https://github.com/JFK/claude-phd-panel-plugin) | optional | reserved for v0.2 deep-review modes |
+| [`claude-phd-panel`](https://github.com/JFK/claude-phd-panel-plugin) | optional | extra reviewer skills; not used by default (usable as custom `gate2.advisors`) |
 | [`kagura-memory`](https://github.com/kagura-ai/memory-cloud) | optional | session-start/summary + recall |
+| `feature-dev` (official marketplace) | optional | suggested implementation workflow after `/start`; provides the `code-reviewer` agent for `/ship --review=code-reviewer` |
+| `superpowers` | optional | `/start --worktree` (smart directory selection), `--with-plan`, `--parallel` |
+| `code-review` | optional | the `/code-review` skill — pre-PR diff review, and the post-PR reviewer when `review.provider` is `code-review` or `both` |
 
 ---
 
@@ -460,7 +464,7 @@ The plugin includes a recommended end-to-end test workflow. In a throwaway test 
 
 - **Issue A** — trivial typo fix (e.g. README typo). Expected: `gate1=green` via `/ask`, fastest path.
 - **Issue B** — medium feature ("add input validation to function X"). Expected: `gate1=yellow` with suggestions, mixed `gate2` advisor verdicts.
-- **Issue C** — cross-cutting redesign. Expected: `/ask` declines → `/ceo` synthesis, `gate2 audit` may fail until conformance is fixed.
+- **Issue C** — cross-cutting redesign. Expected: `/ask` declines → `/ceo` synthesis, and `gate2` advisors likely return yellow or red.
 
 For each:
 
@@ -476,20 +480,17 @@ For each:
 
 ## Limitations
 
-`gh-issue-driven` has been used to ship its own PRs against `JFK/gh-issue-driven` since v0.1.0 (15+ releases). The following known sharp edges exist as of v0.7.0. None lose data or corrupt state, but they affect the operator experience:
+`gh-issue-driven` has been used to ship its own PRs since v0.1.0. The following known sharp edges exist as of v0.18.0. None lose data or corrupt state, but they affect the operator experience:
 
-- **Slow Mode A repos can false-positive `silent_no_op`** ([#23](https://github.com/JFK/gh-issue-driven/issues/23)) — the `/gh-issue-driven:review` loop has a 30s bounded wait for the first Copilot signal. On repos where GitHub's "Automatic Copilot code review" auto-review takes longer than 30s (observed up to ~4 min on `JFK/gh-issue-driven`), the wait expires and the loop is incorrectly skipped with `exit_reason=silent_no_op`. The state file records the diagnosis correctly; recovery is to re-run `/gh-issue-driven:review` once the Copilot review lands. Architectural fix tracked in #23 (fold detection into the polling loop).
-- **`/gh-issue-driven:doctor` does not validate context_id resolution** — the configured `memory.context_id` is resolved at `/start` time, but `/doctor` does not yet check whether it resolves successfully. Tracked as a follow-up.
-- **No loop state machine tests** — the verdict parser and Copilot detection function are fixture-driven tested, but the 5 terminal `exit_reason` states in the `/gh-issue-driven:review` polling loop are not covered by automated tests yet (tracked in [#10](https://github.com/JFK/gh-issue-driven/issues/10)).
+- **`/gh-issue-driven:doctor` does not validate context_id resolution** — the configured `memory.context_id` is resolved at `/start` time, but `/doctor` does not check whether it resolves successfully.
+- **No loop state machine tests** — the verdict parser, the Copilot detection filter, review-thread extraction and the state schema are fixture-tested, but the 6 terminal `exit_reason` states of the `/gh-issue-driven:review` polling loop are not covered by automated tests (tracked in [#10](https://github.com/JFK/gh-issue-driven/issues/10)).
 - **`claude-c-suite:audit` cannot evaluate this plugin via its declared mechanism** — the audit skill's `scripts/audit.py` does not exist in `gh-issue-driven`'s layout. The de-facto baseline is `lint.yml` (which validates frontmatter, JSON syntax, version sync, fixture tests, and inline-jq sync).
-
-For the full list of known issues, see the [v0.4.0 milestone](https://github.com/JFK/gh-issue-driven/milestone/6).
 
 ---
 
 ## Security
 
-See [SECURITY.md](SECURITY.md). TL;DR: this plugin runs `git`, `gh`, and reviewer skills. It never pushes to default branches, never force-pushes, never modifies `~/.claude/settings.json`, and never auto-applies Copilot suggestions without scrutiny.
+See [SECURITY.md](SECURITY.md). TL;DR: this plugin runs `git`, `gh`, and reviewer skills. It never pushes to default branches (except the `/tag` release ceremony), never force-pushes, never modifies `~/.claude/settings.json`, and never auto-applies Copilot suggestions without scrutiny.
 
 ---
 
@@ -497,7 +498,7 @@ See [SECURITY.md](SECURITY.md). TL;DR: this plugin runs `git`, `gh`, and reviewe
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-CI runs `lint.yml` on every push and PR — JSON syntax, version sync, name sync, and command frontmatter parseability.
+CI runs `lint.yml` on every push to `main` and on every PR — JSON syntax, version sync, name sync, command frontmatter parseability, and the fixture/sync tests under `tests/` (Copilot detection, review threads, inline-jq sync, verdict parser, state schema, enum sync, model-tier sync, token baseline).
 
 Before cutting any `v*` tag, maintainers follow the [Release checklist (dogfooding gate)](CONTRIBUTING.md#release-checklist--dogfooding-gate): `patch` releases require 1 representative run, `minor`/`major` releases require 3 runs across typo / mid-size feature / cross-cutting categories, with evidence attached to the release notes.
 

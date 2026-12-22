@@ -10,7 +10,7 @@
 
 `gh-issue-driven` は [Claude Code](https://claude.com/claude-code) のプラグインですが、本質は**オーケストレーション・ハーネス**です。Claude Code 自身のスキルやエージェント（設計レビュア、記憶リコール、`/code-review`、Copilot）を、各フェーズ境界で人間が確認できる 1 本の「Issue → Release」パイプラインに束ねる薄いメタ層です。コードジェネレータでも単発コマンドでもなく、それらのスキルをガバナンスゲートと記憶とともに*編成する*層です。
 
-「issue #142 の作業を始める」を 1 本の再現可能な 3 フェーズワークフローに変えます:
+「issue #142 の作業を始める」を 1 本の再現可能なワークフローに変えます — 中核は 3 フェーズ (`start` → `ship` → `tag`)、その手前で issue を起票する `propose` と、マイルストーン全体を駆動する `objective` があります:
 
 ```mermaid
 graph LR
@@ -46,7 +46,8 @@ graph LR
 ## 60秒クイックスタート
 
 ```text
-# ステップ0 — リポジトリの GitHub Settings ページで一度だけ:
+# ステップ0 — Copilot レビュアを有効にする場合のみ (review.provider = "copilot" または "both"。
+#   デフォルトは "none" で、その場合このステップは不要)。リポジトリの GitHub Settings ページで一度だけ:
 #   Settings → Code review → ☑ Automatic Copilot code review
 #   URL: https://github.com/<owner>/<repo>/settings/code-review
 #   これを有効にすると、Copilot レビューループが gh CLI のバージョンに依存せず動く。
@@ -65,12 +66,12 @@ graph LR
 /plugin marketplace add kagura-ai/memory-cloud       # session-start/summary + recall
 /plugin install kagura-memory@kagura-memory-cloud
 
-# Optional (v0.2 の深掘りレビュー用):
+# Optional (追加のレビュアスキル — デフォルトでは使われません。使う場合は gate2.advisors に追加):
 /plugin marketplace add JFK/claude-phd-panel-plugin
 /plugin install claude-phd-panel@claude-phd-panel
 
 # 任意のリポジトリで:
-/gh-issue-driven:doctor          # 初回環境チェック (ステップ0 の確認 prompt も走る)
+/gh-issue-driven:doctor          # 初回環境チェック (ステップ0 の確認 prompt は Copilot レビュアが有効なときだけ)
 /gh-issue-driven:start 142       # フェーズ1（単一 issue）
 /gh-issue-driven:start 4 12 20   # 複数 issue を1ブランチにまとめることも可能
 # ... 実装、その後 /code-review で diff レビュー ...
@@ -80,7 +81,7 @@ graph LR
 /gh-issue-driven:tag 0.3.0           # フェーズ3 実行 (リリース儀式)
 ```
 
-> **ステップ0 が必要な理由**: GitHub の "Automatic Copilot code review" リポジトリ設定を有効にすると、PR 作成時と push のたびに Copilot レビューが自動で要求されるため、gh CLI のバージョンに関係なくループが自走します。有効化していない場合、プラグインは `gh pr edit --add-reviewer @copilot` にフォールバックしますが、これは `gh < 2.88.0` で **silent に no-op します** ([#15](https://github.com/JFK/gh-issue-driven/issues/15) 参照)。`/gh-issue-driven:doctor` は repo ごとに7日間隔でステップ0 の確認 prompt を出し、どちらのモードも使えない場合は hard fail します。
+> **ステップ0 が必要な理由 (Copilot レビュアを使う場合のみ)**: 事後レビューは opt-in (`review.provider` のデフォルトは `none`) なので、provider を `copilot` か `both` にするまでは関係ありません。GitHub の "Automatic Copilot code review" リポジトリ設定を有効にすると、PR 作成時と push のたびに Copilot レビューが自動で要求されるため、gh CLI のバージョンに関係なくループが自走します。有効化していない場合、プラグインは `gh pr edit --add-reviewer @copilot` にフォールバックしますが、これは `gh < 2.88.0` で **silent に no-op します** ([#15](https://github.com/JFK/gh-issue-driven/issues/15) 参照)。Copilot レビュアが有効なとき、`/gh-issue-driven:doctor` は repo ごとに7日間隔でステップ0 の確認 prompt を出し、どちらのモードも使えない場合は hard fail します。`review.provider` が `none` / `code-review` のときは informational な 1 行を出すだけで、prompt も fail もしません。
 
 ---
 
@@ -88,13 +89,13 @@ graph LR
 
 | コマンド | フェーズ | 動作 |
 |---|---|---|
-| `/gh-issue-driven:start <issue...> [flags]` | 1 | issue 取得、gate 1、推奨 model/effort の `Recommended:` 行の表示（advisory — 切り替えは `/model`）、ブランチ作成。複数 ID でバッチ対応。フラグ: `dry-run`, `force`, `no-memory`, `--branch=<name>`, `--autonomous[=<level>]`（無停止実行のため green/yellow HITL を抑制。主に `/objective` が使用） |
-| `/gh-issue-driven:ship [flags]` | 2 | gate 2、PR 作成、session 保存。事後レビューは opt-in (`review.provider`、デフォルト `none`)、設定時は `/ship` がレビューループを `/gh-issue-driven:review` へ **委譲**。フラグ: `dry-run`, `force`, `no-copilot`, `draft`, `auto-skip`, `--review=code-reviewer`, `--autonomous[=<level>]`（無停止実行のため green/yellow + レビュー起動 HITL を抑制。主に `/objective` が使用） |
-| `/gh-issue-driven:review [flags]` | 2 | **事後レビューループの正規の置き場所** — open 済み PR に対してレビューを実行(または再実行) (Copilot / `/code-review` / both、`review.provider` に従う)。re-entrant 設計。フラグ: `dry-run`, `force`, `--autonomous[=<level>]` |
-| `/gh-issue-driven:tag <version> [flags]` | 3 | リリース儀式: リリースノート生成、manifest bump、`CHANGELOG.md` 更新、commit、annotated tag、push、GitHub Release 作成。フラグ: `dry-run`, `force`, `--notes-file=<path>` |
+| `/gh-issue-driven:start <issue...> [flags]` | 1 | issue 取得、gate 1、推奨 model/effort の `Recommended:` 行の表示（advisory — 切り替えは `/model`）、ブランチ作成。複数 ID でバッチ対応。フラグ: `dry-run`, `force`, `no-memory`, `--worktree`, `--branch=<name>`, `auto-size`, `--with-plan`, `--parallel`, `--autonomous[=<level>]`（無停止実行のため green/yellow HITL を抑制。主に `/objective` が使用） |
+| `/gh-issue-driven:ship [flags]` | 2 | gate 2、PR 作成、session 保存。事後レビューは opt-in (`review.provider`、デフォルト `none`)、設定時は `/ship` がレビューループを `/gh-issue-driven:review` へ **委譲**。フラグ: `dry-run`, `force`, `no-copilot`, `draft`, `resume`, `auto-skip`, `--review=code-reviewer`, `--autonomous[=<level>]`（無停止実行のため green/yellow + レビュー起動 HITL を抑制。主に `/objective` が使用） |
+| `/gh-issue-driven:review [flags]` | 2 | **事後レビューループの正規の置き場所** — open 済み PR に対してレビューを実行(または再実行) (Copilot / `/code-review` / both、`review.provider` に従う)。re-entrant 設計。フラグ: `dry-run`, `--autonomous[=<level>]`。PR 番号 (`#<n>` または `<n>`) を明示的に渡すことも可能 (省略時は state file から読む) |
+| `/gh-issue-driven:tag <version> [flags]` | 3 | リリース儀式: tag 前に CI と同じチェックをローカルで全て実行、リリースノート生成、manifest bump、`CHANGELOG.md` 更新、commit、annotated tag、commit と tag を atomic に push、GitHub Release 作成。フラグ: `dry-run`, `force`, `--notes-file=<path>` |
 | `/gh-issue-driven:propose <description> [flags]` | 0 | issue の下書きと作成: dedup チェック、品質レビュー、PM エンリッチメント、HITL 確認。フラグ: `dry-run`, `force` |
 | `/gh-issue-driven:objective <milestone> [flags]` | G | **マイルストーンを PR まで駆動**: 各 open issue について `start` → 実装（TDD + 差分に対する軽量 inner-review パス、model-tier rubric の `auto` ティア）→ `ship`（gate2 + PR + session-summary; PR後レビューは opt-in）を回し、issue 間で resumable state に checkpoint。**red** verdict で HITL 停止、green/yellow は継続。委譲先 start/ship に `--autonomous=<goal.autonomy>` を渡すので、`red-only`/`unattended` では green/yellow + レビュー起動 prompt が抑制され、green/yellow パスは完全無停止で動きます (#74)。マージも default branch への push もしません。コスト制御: 事後レビューは `review.provider`（デフォルト `none`）または毎回指定の `no-copilot` フラグで opt-in、修正適用モデルは `review.model`（デフォルト `auto`）で right-size、inner-review のモデルは `goal.inner_review.model`（デフォルト `auto`）または `review-model=<tier>` で選択可能。フラグ: `dry-run`, `force`, `resume`, `no-copilot`, `review-model=<tier>` |
-| `/gh-issue-driven:doctor [verbose\|fix]` | — | read-only な環境健康診断 |
+| `/gh-issue-driven:doctor [verbose\|fix]` | — | 環境健康診断。ほぼ read-only: リポジトリには一切触れず、書き込むのは `~/.claude/cache/gh-issue-driven/` 配下の自身の Copilot setup 確認キャッシュのみ |
 | `/gh-issue-driven:config [show\|init\|path\|<key>]` | — | 実効設定の表示、テンプレート初期化 |
 | `/gh-issue-driven:status [<branch>\|all\|proposals]` | — | カレントブランチ(または全ブランチ/提案一覧)の state 表示 |
 
@@ -154,11 +155,11 @@ PR が default branch にマージされ、milestone の準備が整った後に
 
 1. **Pre-flight**: default branch にいるか? 作業ツリーはクリーンか? remote と同期しているか?
 2. **Milestone readiness**: 指定バージョンに対応する milestone に open issues が残っていないか(残っている場合は `force` で警告付き続行)。
-3. **Lint + tests**: `check-frontmatter.py` と `tests/*.sh` がファイル変更前に走る。
+3. **Lint + tests**: CI (`lint.yml`) と同じチェック (frontmatter lint と `tests/` のスクリプト) がファイル変更前にローカルで走る。
 4. **リリースノート生成**: milestone の closed issues をラベルでグルーピング(`bug` → "Bug Fixes"、`enhancement` → "Enhancements" など `tag.label_group_map` で設定可)、"Full Changelog" 比較リンク付き。
-5. **Manifest bump**: `.claude-plugin/plugin.json` と `.claude-plugin/marketplace.json` を Edit tool で更新(traceability のため sed は使わない)。2 ファイルが bump 前から非同期な場合は abort。
+5. **Manifest bump**: `.claude-plugin/plugin.json` と `.claude-plugin/marketplace.json` を Edit tool で更新(traceability のため sed は使わない)。2 ファイルが bump 前から非同期な場合は abort。`README.md` / `README.ja.md` の static な release badge も同じタイミングで bump (best-effort)。
 6. **CHANGELOG.md 更新**: 先頭に日付付きエントリを prepend、GitHub Release ページへリンク。
-7. **Commit**: `chore: release v<version>`(リリース3ファイルのみ stage)。
+7. **Commit**: `chore: release v<version>`(リリースファイルのみ stage — manifest 2 つ、`CHANGELOG.md`、badge が変わった場合は README 2 つ)。
 8. **Annotated tag**: `git tag -a v<version>`(annotated が必須 ― `--follow-tags` は lightweight tag を拾わない)。
 9. **Push**: `git push --follow-tags origin <default_branch>` で commit と tag を一緒に送信、partial-failure window を閉じる。
 10. **GitHub Release 作成**: `gh release create v<version> --notes-file ...` で生成したノートを使用。
@@ -186,7 +187,7 @@ PR が default branch にマージされ、milestone の準備が整った後に
 - **last-wins**: 応答中に複数行ある場合、最後の出現が勝つ（"最初は red と思ったが結局 green" のような自然な記述に対応）。
 - **case insensitive**: `Green` / `green` / `GREEN` はすべて `green` に正規化される。
 - **末尾の句読点 OK**: `## Verdict: green.` のような形式も `\b<token>\b` で許容される。
-- **キーワードヒューリスティックは fallback のみ**: 構造化行が無い場合だけ走る。fallback したときは `verdict_parser=heuristic` という warn ログを emit するので、ヒューリスティック完全廃止 (v0.4) の判断材料として追跡可能。
+- **キーワードヒューリスティックは fallback のみ**: 構造化行が無い場合だけ走る。fallback したときは `verdict_parser=heuristic` という warn ログを emit するので、ヒューリスティック完全廃止の判断材料として追跡可能。
 - **`decline` は gate1 routing 専用トークン**: 別チャネルではない。本文中に "decline" の単語が出ても、それは routing シグナルではなくレビュアの推論。
 
 `claude-c-suite` / `claude-phd-panel` などの reviewer skill を保守している場合、この行を出力するように改修すれば統合がよりクリーンになる。
@@ -200,7 +201,7 @@ PR が default branch にマージされ、milestone の準備が整った後に
 ### 1 つのフラグに 2 系統のパス
 
 - **`superpowers` プラグインが入っている場合**: `superpowers:using-git-worktrees` に委譲されます。smart directory selection によって、通常はリポジトリ外の sibling path に worktree が配置されます。
-- **入っていない場合**: フォールバックとしてリポジトリ内の `.worktrees/<branch>` に作成します。このディレクトリは `/.worktrees/` エントリで gitignore しておく想定で、`/gh-issue-driven:doctor fix` を実行すると `/.worktrees/` 追記用の `try:` コマンドが表示されます(doctor 自身は read-only でファイル編集は一切しないため、オペレータが手動で実行します)。`--branch=<override>` と併用すると `.worktrees/<override>` に配置されます。
+- **入っていない場合**: フォールバックとしてリポジトリ内の `.worktrees/<branch>` に作成します。このディレクトリは `/.worktrees/` エントリで gitignore しておく想定で、`/gh-issue-driven:doctor fix` を実行すると `/.worktrees/` 追記用の `try:` コマンドが表示されます(doctor 自身はリポジトリのファイルを一切編集しないため、オペレータが手動で実行します)。`--branch=<override>` と併用すると `.worktrees/<override>` に配置されます。
 
 どちらのパスでも、`start` の recap に `cd <worktree-path>` のヒントが表示されるので、次のシェルプロンプトで正しい作業ディレクトリに移動できます。
 
@@ -365,7 +366,8 @@ skill が見つからない場合の degrade：
 
 | キー | デフォルト | 備考 |
 |---|---|---|
-| `default_branch` | `main` | base ブランチ |
+| `default_branch` | `main` | `/start` (feature branch の分岐元) と `/tag` (リリース時にいるべきブランチ) が読みます。`/ship` と `/review` はこのキーを読まず、GitHub に repo の default branch を問い合わせます (`gh repo view`)。 |
+| `branch.type_label_map` | bug/fix/feature/... → fix/feat/... | issue のラベルをブランチの type prefix に変換するマップ |
 | `memory.context_id` | `null` (auto-detect) | Kagura Memory の recall 用コンテキスト。`null` (repo ごとに auto-detect)、`owner/repo` をキーとした **dict** (例: `{"JFK/gh-issue-driven": "<uuid>", "*": "<uuid>"}` — `"*"` は wildcard fallback)、または legacy scalar (UUID / name) を受け付ける。初回 `/start` 時にそのリポジトリ用のコンテキストを選択/作成するプロンプトが出て、dict のそのリポジトリのキーに永続化される。詳細は `/gh-issue-driven:config show`。 |
 | `gate1.primary` | `/claude-c-suite:ask` | gate1 の最初のレビュア |
 | `gate1.fallback` | `/claude-c-suite:ceo` | decline 時のエスカレーション先 |
@@ -377,7 +379,7 @@ skill が見つからない場合の degrade：
 | `review.model` | `auto` | **レビュー修正を適用する**モデルを right-size（`auto`\|`haiku`\|`sonnet`\|`opus`\|`fable`、または完全なモデル id）。`auto` は `/gh-issue-driven:config` の共通 model-tier rubric で差分の規模からティアを選択 — `fable` には解決しない（opt-in 専用） |
 | `followups.memos_to_memory` | `true` | レビューのメモを Kagura Memory に保存し、`/ship` で変更ファイルの未解決メモを引く。`false` なら PR 本文に列挙する |
 | `followups.bug_milestone` | `next` | レビュー指摘から起票するバグ issue のマイルストーン — `next` または `current` |
-| `copilot.enabled` | _(deprecated)_ | もはや参照されません — 代わりに `review.provider` を使用 |
+| `copilot.enabled` | _(削除済み)_ | スキーマから削除されました — 代わりに `review.provider` を使用。古い設定ファイルにこのキー (や `dry_run_env_var`、`gate2.yellow_continue_requires_confirm`) が残っていても受け付けられ、無視されます。 |
 | `copilot.max_loops` | `5` | 最大ループ数 |
 | `copilot.poll_interval_sec` | `60` | poll 間隔 |
 | `copilot.max_wait_sec` | `900` | 1ループあたりの最大待機時間 |
@@ -442,21 +444,57 @@ Copilot ループは設定なしで動作しますが、以下の2つのオプ�
 | `jq` | 必須 | JSON パース |
 | `python3` | 推奨 | 一部ヘルパー |
 | [`claude-c-suite`](https://github.com/JFK/claude-c-suite-plugin) | 推奨 | gate1/gate2 レビュア（無くても degrade して動く） |
-| [`claude-phd-panel`](https://github.com/JFK/claude-phd-panel-plugin) | optional | v0.2 の深掘りレビュー用 |
+| [`claude-phd-panel`](https://github.com/JFK/claude-phd-panel-plugin) | optional | 追加のレビュアスキル。デフォルトでは未使用 (`gate2.advisors` のカスタム値として利用可) |
 | [`kagura-memory`](https://github.com/kagura-ai/memory-cloud) | optional | session-start/summary と recall |
+| `feature-dev` (公式 marketplace) | optional | `/start` 後の推奨実装ワークフロー。`/ship --review=code-reviewer` 用の `code-reviewer` agent を提供 |
+| `superpowers` | optional | `/start --worktree` (smart directory selection)、`--with-plan`、`--parallel` |
+| `code-review` | optional | `/code-review` スキル — PR 前の diff レビュー、および `review.provider` が `code-review` / `both` のときの事後レビュア |
+
+---
+
+## 試してみる
+
+推奨の end-to-end テスト手順があります。使い捨てのテスト repo に issue を 3 つ立ててください:
+
+- **Issue A** — 些細な typo 修正 (例: README の typo)。期待値: `/ask` 経由で `gate1=green`、最短パス。
+- **Issue B** — 中規模の機能 (「関数 X に入力バリデーションを追加」など)。期待値: 提案付きの `gate1=yellow`、`gate2` advisor の verdict は混在。
+- **Issue C** — 横断的な再設計。期待値: `/ask` が decline → `/ceo` が統合、`gate2` advisor は yellow か red になりやすい。
+
+それぞれについて:
+
+1. `/gh-issue-driven:doctor`
+2. `/gh-issue-driven:start <id> dry-run` (副作用が無いことを確認)
+3. `/gh-issue-driven:start <id>` (本番実行)
+4. 修正を実装
+5. `/gh-issue-driven:ship dry-run`
+6. `/gh-issue-driven:ship`
+7. `/gh-issue-driven:status`
 
 ---
 
 ## Limitations / 既知の制限事項
 
-`gh-issue-driven` は v0.1.0 以来 15 回以上のリリースで `JFK/gh-issue-driven` 自身の PR を ship してきました。v0.7.0 時点で以下の既知の sharp edge があります。データ損失や state corruption は無いものの、operator experience に影響します:
+`gh-issue-driven` は v0.1.0 以来、自身の PR を ship するのに使われてきました。v0.18.0 時点で以下の既知の sharp edge があります。データ損失や state corruption は無いものの、operator experience に影響します:
 
-- **遅い Mode A repo で `silent_no_op` の false-positive** ([#23](https://github.com/JFK/gh-issue-driven/issues/23)) — `/gh-issue-driven:review` ループの bounded wait は 30秒。GitHub の "Automatic Copilot code review" auto-review が 30秒以上かかる repo (`JFK/gh-issue-driven` で実測 ~4分) では wait が expire し、loop が誤って skip され `exit_reason=silent_no_op` が記録される。state file の診断は正しいので、Copilot review が landing したら `/gh-issue-driven:review` を再実行すれば復旧可能。アーキテクチャ的な修正は #23 で追跡 (検出を polling loop に統合)。
-- **`/gh-issue-driven:doctor` が context_id の解決を validate しない** — `memory.context_id` は `/start` 時に解決されるが、`/doctor` ではまだ解決チェックが行われない。follow-up として追跡。
-- **loop state machine のテスト無し** — verdict parser と Copilot detection function は fixture-driven test されているが、`/gh-issue-driven:review` polling loop の 5 つの terminal `exit_reason` state は自動テストで cover されていない ([#10](https://github.com/JFK/gh-issue-driven/issues/10) で追跡)。
+- **`/gh-issue-driven:doctor` が context_id の解決を validate しない** — `memory.context_id` は `/start` 時に解決されるが、`/doctor` では解決チェックが行われない。
+- **loop state machine のテスト無し** — verdict parser、Copilot detection filter、review thread 抽出、state schema は fixture-driven test されているが、`/gh-issue-driven:review` polling loop の 6 つの terminal `exit_reason` state は自動テストで cover されていない ([#10](https://github.com/JFK/gh-issue-driven/issues/10) で追跡)。
 - **`claude-c-suite:audit` がこのプラグインを評価できない** — audit skill の `scripts/audit.py` がこのプラグインの layout に存在しない。de-facto baseline は `lint.yml` (frontmatter 検証、JSON syntax、version sync、fixture test、inline-jq sync を validate)。
 
-既知 issue の全リストは [v0.4.0 milestone](https://github.com/JFK/gh-issue-driven/milestone/6) を参照してください。
+---
+
+## セキュリティ
+
+[SECURITY.md](SECURITY.md) を参照してください。要約: このプラグインは `git`、`gh`、レビュアスキルを実行します。default branch への push、force-push、`~/.claude/settings.json` の変更は行わず、Copilot の提案を精査なしに自動適用することもありません (default branch へ push するのはリリース儀式の `/tag` のみ)。
+
+---
+
+## 開発
+
+[CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
+
+CI は `main` への push と全ての PR で `lint.yml` を実行します — JSON syntax、version sync、name sync、command frontmatter の parse、および `tests/` 配下の fixture / sync テスト (Copilot detection、review threads、inline-jq sync、verdict parser、state schema、enum sync、model-tier sync、token baseline)。
+
+`v*` tag を切る前に、メンテナは [Release checklist (dogfooding gate)](CONTRIBUTING.md#release-checklist--dogfooding-gate) に従います: `patch` リリースは代表的な run 1 本、`minor` / `major` リリースは typo / 中規模機能 / 横断的変更の 3 カテゴリで 3 本の run が必要で、証跡をリリースノートに添付します。
 
 ---
 

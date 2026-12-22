@@ -39,7 +39,7 @@ Then exit.
 
 ### 3. Pretty-print the state
 
-Read the JSON. Extract issue data using the same v1/v2 compatibility logic as `ship.md` step 1b: if `state.issues` array exists, use it; otherwise synthesize from `state.issue_number`/`state.issue_title`/`state.issue_url`.
+Read the JSON. Extract issue data using the same v1/v2 compatibility logic as `ship.md` step 1b: if `state.issues` array exists, use it; otherwise synthesize from `state.issue_number`/`state.issue_title`/`state.issue_url`. A state file may carry only `branch`, `phase`, `pr` and `review` (`/gh-issue-driven:review` creates that minimal shape when run with an explicit PR number and no prior state) — render every absent field or block as `-` and do not fail.
 
 Print a single block:
 
@@ -55,18 +55,28 @@ Issue   #<num> <title>
 </if>
 Repo    <repo>
 Branch  <branch>  (type: <type>)
+<if state.worktree_path is a non-null string:>
+Worktree <worktree_path>
+        cd <worktree_path>
+</if>
 Phase   <phase>   (started <relative time ago>)
 
 Gate1   <verdict>  (via /<reviewer>[, escalated to /ceo])
         Full output: <summary_path>
 
-Gate2   <aggregate verdict>
+Gate2   <aggregate verdict>   ← green | yellow | red | unknown (no advisor responded); "-" when the gate2 block is absent
         - audit:       <pass|fail|skipped|unknown>   ← see audit value semantics below
         - binary_gate: <skill name or "(none)">  ← omit this line if state lacks the field (older state files)
         <for each key in sorted keys of advisor_verdicts:>
         - <key>: <advisor_verdicts[key]>
         </for>
+        Reviewer: <gate2.reviewer>            ← "cascade" or "code-reviewer-agent"; omit the line if absent
+        Skipped:  <gate2.skipped_advisors, comma-separated>  (diff scope: <gate2.diff_scope>)  ← omit the line if skipped_advisors is absent or empty; omit the parenthesis if diff_scope is null/absent
         Full output: <summary_path>
+
+<if state.followups exists and any of its lists is non-empty:>
+Follow-ups  fix-now: <len(followups.fix_now)>, bugs: <len(followups.bugs)> (<"#n" for each filed followups.bugs[].issue>), memos: <len(followups.memos)>, resolved memos: <len(followups.memos_resolved)>
+</if>
 
 PR      <pr_url>  (#<number>, opened <relative time ago>)
         Live state: <reviewDecision from gh pr view>
@@ -88,6 +98,8 @@ Review  provider: <review.provider>
         Threads:   <review.copilot.threads_replied> replied, <review.copilot.threads_resolved> resolved  ← (omit line if both absent — backward compat)
         Last polled: <relative time>
 ```
+
+`Phase` is one of the values the commands write: `started` (`/start` stopped at gate1 before creating a branch), `designed` (`/start` finished), `gated` (`/ship` ran gate2), `pr_open` (`/ship` created the PR). Print any other value verbatim. `Worktree`, `Reviewer`, `Skipped` and `Follow-ups` come from `start.md` step 14 (`worktree_path`) and `ship.md` step 10 (`gate2.reviewer`, `gate2.skipped_advisors`, `gate2.diff_scope`, `followups`); all are schema-additive, so omit each line when its field is absent or null.
 
 The `Detection` and `Exit` lines are produced by `commands/review.md` step 5b (the review loop) and step 6 (state write). They are the post-mortem signal for "did the loop run, and if not, why" — see review.md step 5b for the field semantics. If the state file does not have these fields (e.g. the branch was started before they existed, or the loop is still mid-iteration), omit the corresponding line rather than printing `null`.
 
@@ -138,8 +150,8 @@ Wrap in `2>/dev/null || echo '(could not fetch live state)'` so this never fails
 
 If `$ARGUMENTS == "all"`:
 
-1. Glob `~/.claude/cache/gh-issue-driven/*.json`.
-2. For each file, parse the JSON and print one row:
+1. Glob `~/.claude/cache/gh-issue-driven/*.json` (top level only — `proposals/` and `objective/` are separate). Skip every file that is not a branch state file: skip `*.copilot-setup.json` (the `/gh-issue-driven:doctor` confirmation cache) and any file that fails to parse or has no string `branch` field (`jq -e '.branch | type == "string"'`).
+2. For each remaining file, parse the JSON and print one row:
 
    ```
    <branch> | <phase> | gate1=<verdict> | gate2=<aggregate> | review=<provider> | pr=#<num or ->
